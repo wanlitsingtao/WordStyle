@@ -252,15 +252,32 @@ def compute_conversion_task_stats(all_users, today):
     return {'total': total, 'today': today_count, 'failed': failed}
 
 
-def filter_sort_paginate_users(all_users, keyword, sort_by, page, page_size):
+# [2026-11-30 / Bug #032] 用户列表列头：顺序即界面列顺序。
+# 每个列头都是一枚按钮，点击后由服务器对**全量用户**重新排序，排序完成后才分页。
+USER_LIST_COLUMNS = [
+    "用户ID", "剩余段落", "已用段落", "总转换数", "余额",
+    "状态", "注册时间", "最后登录", "用户名",
+]
+USER_LIST_DEFAULT_SORT_COL = "总转换数"
+
+
+def filter_sort_paginate_users(all_users, keyword, sort_col, desc, page, page_size):
     """
-    用户列表的纯逻辑处理：搜索过滤 → 排序 → 分页。
+    用户列表的纯逻辑处理：搜索过滤 → **对全量数据排序** → 分页。
 
     （抽离为独立函数，便于自动化测试；不含任何 Streamlit 依赖）
 
-    :param all_users: 原始用户字典列表
+    [2026-11-30 / Bug #032] 排序改由「列头按钮」驱动：
+      · sort_col 取 USER_LIST_COLUMNS 中的列名，任意一列都可排序；desc 控制升/降序。
+      · 排序发生在分页之前、作用于全部匹配用户，翻页不会改变全局顺序。
+      · 界面表格改用 st.table（静态、无客户端表头排序），彻底消除
+        「点表头只排当前页」的误导行为。
+
+    :param all_users: 用户字典列表。调用方需为每个用户预填 ``_used_paragraphs``
+                      派生字段（由 get_used_paragraphs() 计算），供「已用段落」列排序
     :param keyword: 搜索关键词（大小写不敏感，函数内部自行归一化；空串表示不过滤）
-    :param sort_by: 排序方式，取值：总转换次数 / 注册时间 / 剩余段落 / 余额
+    :param sort_col: 排序列名，取值 USER_LIST_COLUMNS
+    :param desc: True 降序 / False 升序
     :param page: 目标页码（从 1 开始，越界会被自动纠正）
     :param page_size: 每页条数
     :return: (page_users, total, total_pages, current_page, start_idx, end_idx)
@@ -282,31 +299,38 @@ def filter_sort_paginate_users(all_users, keyword, sort_by, page, page_size):
     else:
         users = list(all_users)
 
-    # 排序：默认按总转换次数降序；附带稳定次级排序键，保证分页时顺序稳定
-    if sort_by == "总转换次数":
-        users.sort(
-            key=lambda x: (
-                _to_number(x.get('total_converted')),
-                sort_key_ts(x.get('created_at')),
-                str(x.get('user_id') or ''),
-            ),
-            reverse=True
-        )
-    elif sort_by == "注册时间":
-        users.sort(
-            key=lambda x: (sort_key_ts(x.get('created_at')), str(x.get('user_id') or '')),
-            reverse=True
-        )
-    elif sort_by == "剩余段落":
-        users.sort(
-            key=lambda x: (_to_number(x.get('paragraphs_remaining')), str(x.get('user_id') or '')),
-            reverse=True
-        )
-    elif sort_by == "余额":
-        users.sort(
-            key=lambda x: (_to_number(x.get('balance')), str(x.get('user_id') or '')),
-            reverse=True
-        )
+    # 排序列 → 主键口径（数值 / 时间 / 字符串三类；同一列内类型一致）
+    numeric_fields = {
+        "剩余段落": "paragraphs_remaining",
+        "已用段落": "_used_paragraphs",
+        "总转换数": "total_converted",
+        "余额": "balance",
+    }
+    time_fields = {"注册时间": "created_at", "最后登录": "last_login"}
+
+    def _primary(u):
+        if sort_col == "总转换数":
+            # 沿用历史口径：次数相同时按注册时间降序作次级键
+            return (_to_number(u.get('total_converted')),
+                    sort_key_ts(u.get('created_at')))
+        if sort_col in numeric_fields:
+            return _to_number(u.get(numeric_fields[sort_col]))
+        if sort_col in time_fields:
+            return sort_key_ts(u.get(time_fields[sort_col]))
+        if sort_col == "状态":
+            return 1 if u.get('is_active', True) else 0
+        if sort_col == "用户名":
+            # 未绑定账号显示「未绑定」，排序按同一显示值，避免空串沉底
+            return str(u.get('username') or '未绑定')
+        if sort_col == "用户ID":
+            return str(u.get('user_id') or '')
+        # 未知列名（防御）：退化为默认列，避免整页报错
+        return _to_number(u.get('total_converted'))
+
+    # 关键：排序作用于 users（全量过滤结果），之后才切片分页
+    # user_id 作稳定次级键，保证跨页顺序不抖动
+    users.sort(key=lambda x: (_primary(x), str(x.get('user_id') or '')),
+               reverse=bool(desc))
 
     # 分页计算与页码边界保护
     total = len(users)
@@ -485,27 +509,23 @@ def show_user_management():
         st.session_state.user_page = 1
     if 'user_list_signature' not in st.session_state:
         st.session_state.user_list_signature = None
+    # [2026-11-30 / Bug #032] 列头按钮排序状态：作用于全量数据，非当前页
+    if 'user_sort_col' not in st.session_state:
+        st.session_state.user_sort_col = USER_LIST_DEFAULT_SORT_COL
+    if 'user_sort_desc' not in st.session_state:
+        st.session_state.user_sort_desc = True
 
     try:
         # 显示当前数据源信息（调试用）
         st.info(f"📊 当前数据源: {get_data_source()}")
 
-        # 搜索和筛选
-        col1, col2, col3 = st.columns([2, 1, 1])
+        # 搜索与每页条数
+        col1, col2 = st.columns([3, 1])
 
         with col1:
             search_keyword = st.text_input("🔍 搜索用户", placeholder="输入用户ID或用户名")
 
         with col2:
-            # [NEW] 默认按“总转换次数”降序
-            sort_by = st.selectbox(
-                "排序方式",
-                ["总转换次数", "注册时间", "剩余段落", "余额"],
-                index=0
-            )
-
-        with col3:
-            # [NEW] 每页显示条数（配合分页使用）
             page_size = st.selectbox("每页显示", [10, 20, 50, 100], index=1)
 
         # 加载所有用户数据
@@ -519,28 +539,30 @@ def show_user_management():
                 st.code(traceback.format_exc())
                 all_users = []
 
+        # [2026-11-30 / Bug #032] 「已用段落」派生值必须在全量数据上算好，
+        # 否则按该列排序时只有当前页有值，全量顺序会错。
+        all_users = [dict(u, _used_paragraphs=get_used_paragraphs(u))
+                     for u in all_users]
+
         # [NEW] 搜索过滤 + 排序 + 分页（纯逻辑见 filter_sort_paginate_users，便于自动化测试）
         keyword = (search_keyword or '').strip().lower()
         page_size = int(page_size)
 
-        # 搜索 / 排序 / 每页条数变化时，自动回到第 1 页
-        signature = (keyword, sort_by, page_size)
+        # 搜索 / 排序列 / 升降序 / 每页条数变化时，自动回到第 1 页
+        signature = (keyword, st.session_state.user_sort_col,
+                     st.session_state.user_sort_desc, page_size)
         if st.session_state.user_list_signature != signature:
             st.session_state.user_list_signature = signature
             st.session_state.user_page = 1
 
         users, total, total_pages, current_page, start_idx, end_idx = filter_sort_paginate_users(
-            all_users, keyword, sort_by, st.session_state.user_page, page_size
+            all_users, keyword, st.session_state.user_sort_col,
+            st.session_state.user_sort_desc, st.session_state.user_page, page_size
         )
         # 页码越界时回写纠正后的页码，保证状态与展示一致
         st.session_state.user_page = current_page
 
         st.info(f"共找到 {total} 个用户，第 {current_page}/{total_pages} 页，本页显示第 {start_idx + 1}-{end_idx} 条")
-
-        # [NOTE 2026-11-17] st.dataframe 的表头点击排序只作用于当前页已加载的记录，
-        # 不会重新查询全量数据；若用户误以为表头排序=全量排序，会看到“缺行”的假象
-        # （实际是按“排序方式”分页后，仅当前页被客户端重排）。加提示避免误解。
-        st.caption("提示：直接点击表头排序只影响当前页已加载的记录；如需对全部用户排序，请使用上方“排序方式”下拉框，翻页前先选好排序方式。")
 
         if users:
             # 显示用户列表
@@ -562,7 +584,26 @@ def show_user_management():
                     "用户名": username if username else "未绑定"
                 })
 
-            st.dataframe(user_data, use_container_width=True, hide_index=True)
+            # [2026-11-30 / Bug #032] 列头按钮替代表头：点击 → 服务器对全量用户
+            # 重新排序 → 再分页 → 静态表格展示。st.table 没有客户端表头排序，
+            # 不会再出现「点了表头只排本页」的假象。
+            st.caption("点击列头按钮按该列对全部用户排序，再次点击切换升序 / 降序；排序完成后才分页。")
+            sort_btn_cols = st.columns(len(USER_LIST_COLUMNS))
+            for i, col_name in enumerate(USER_LIST_COLUMNS):
+                active = (col_name == st.session_state.user_sort_col)
+                mark = (" ▼" if st.session_state.user_sort_desc else " ▲") if active else ""
+                with sort_btn_cols[i]:
+                    if st.button(col_name + mark, key=f"user_sort_btn_{i}",
+                                 use_container_width=True):
+                        if active:
+                            st.session_state.user_sort_desc = not st.session_state.user_sort_desc
+                        else:
+                            st.session_state.user_sort_col = col_name
+                            st.session_state.user_sort_desc = True
+                        st.session_state.user_page = 1
+                        st.rerun()
+
+            st.table(user_data, hide_index=True)
 
             # ==================== [NEW] 分页控件：上一页 / 下一页 ====================
             col_prev, col_pageinfo, col_next = st.columns([1, 2, 1])
