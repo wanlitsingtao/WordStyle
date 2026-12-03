@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Optional
 
 # [OK] 支持UptimeRobot健康检查：通过URL参数检测
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 try:
     # 获取当前URL参数
     query_params = st.query_params
@@ -348,6 +348,90 @@ def filter_sort_paginate_users(all_users, keyword, sort_col, desc, page, page_si
     return users[start_idx:end_idx], total, total_pages, page, start_idx, end_idx
 
 
+def build_user_table_rows(users):
+    """把用户字典列表转成表格显示行（列顺序 = USER_LIST_COLUMNS）。纯函数，无 Streamlit 依赖。
+
+    显示口径集中在此，UI 与测试共用同一实现：
+      · 用户名未绑定显示「未绑定」；已用段落取 get_used_paragraphs；时间走 format_datetime。
+    """
+    import html as _html
+
+    rows = []
+    for user in users:
+        username = str(user.get('username') or '').strip()
+        rows.append({
+            "用户ID": user.get('user_id', '-'),
+            "剩余段落": user.get('paragraphs_remaining', 0),
+            "已用段落": get_used_paragraphs(user),
+            "总转换数": user.get('total_converted', 0),
+            "余额": user.get('balance', 0.0),
+            "状态": "✅ 活跃" if user.get('is_active', True) else "❌ 禁用",
+            "注册时间": format_datetime(user.get('created_at', '')),
+            "最后登录": format_datetime(user.get('last_login', '')),
+            "用户名": username if username else "未绑定",
+        })
+    return rows
+
+
+def build_user_table_html(rows, sort_col, sort_desc, query_base):
+    """生成真 <table> 的 HTML（列头为可点击链接，点击后改 URL 参数触发重跑）。
+
+    设计（2026-12-03 / Bug #033）：
+      · 列头是真正的 <th><a>，不是额外一排按钮；点击即把 sort_col / sort_desc 写进 URL。
+      · Python 侧从 URL 读参数 → filter_sort_paginate_users 对**全量**用户排序 → 分页 → 本函数渲染。
+        排序口径仍是唯一实现（Python 纯函数），无 JS 复刻、无 DOMPurify 脚本注入风险。
+      · query_base 是调用方给出的「除排序外需保留的 URL 参数」字典（q / page / page_size）。
+
+    :return: (html_text, sort_links)；sort_links 为列名 → href，便于测试断言列头可点。
+    """
+    import html as _html
+
+    def _href(col):
+        params = dict(query_base)
+        params['sort_col'] = col
+        # 点当前列 → 切换升/降；点新列 → 默认降序
+        params['sort_desc'] = '0' if (col == sort_col and sort_desc) else '1'
+        params['page'] = 1
+        return '?' + urlencode(params)
+
+    head = []
+    for col in USER_LIST_COLUMNS:
+        mark = ''
+        if col == sort_col:
+            mark = ' <span class="ws-sort-mark">' + ('▼' if sort_desc else '▲') + '</span>'
+        cls = ' class="ws-sorted"' if col == sort_col else ''
+        head.append(
+            '<th' + cls + '><a href="' + _html.escape(_href(col), quote=True) + '">'
+            + _html.escape(col) + mark + '</a></th>'
+        )
+
+    body = []
+    for row in rows:
+        cells = []
+        for col in USER_LIST_COLUMNS:
+            val = row.get(col, '')
+            cells.append('<td>' + _html.escape(str(val if val is not None else '')) + '</td>')
+        body.append('<tr>' + ''.join(cells) + '</tr>')
+
+    css = (
+        '<style>'
+        '.ws-user-table{width:100%;border-collapse:collapse;font-size:0.86rem;}'
+        '.ws-user-table th,.ws-user-table td{border:1px solid #d0d7de;padding:6px 8px;text-align:left;}'
+        '.ws-user-table th{background:#f6f8fa;white-space:nowrap;}'
+        '.ws-user-table th a{color:inherit;text-decoration:none;cursor:pointer;}'
+        '.ws-user-table th a:hover{text-decoration:underline;}'
+        '.ws-user-table th.ws-sorted{background:#e8f0fe;}'
+        '.ws-user-table .ws-sort-mark{color:#1a73e8;font-size:0.75rem;}'
+        '.ws-user-table tbody tr:nth-child(even){background:#fafbfc;}'
+        '</style>'
+    )
+    table = (
+        css + '<table class="ws-user-table"><thead><tr>' + ''.join(head)
+        + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table>'
+    )
+    return table, {col: _href(col) for col in USER_LIST_COLUMNS}
+
+
 # ==================== 数据看板 ====================
 
 def show_dashboard():
@@ -509,11 +593,27 @@ def show_user_management():
         st.session_state.user_page = 1
     if 'user_list_signature' not in st.session_state:
         st.session_state.user_list_signature = None
-    # [2026-11-30 / Bug #032] 列头按钮排序状态：作用于全量数据，非当前页
-    if 'user_sort_col' not in st.session_state:
-        st.session_state.user_sort_col = USER_LIST_DEFAULT_SORT_COL
-    if 'user_sort_desc' not in st.session_state:
-        st.session_state.user_sort_desc = True
+    # [2026-12-03 / Bug #033] 排序状态由 URL 参数驱动：点真表头 → 链接带 sort_col /
+    # sort_desc 导航回来 → Python 对全量用户排序后再分页。搜索词与每页条数一并写进
+    # 链接，整页导航后不丢失。
+    def _qp_get(key, default):
+        try:
+            value = st.query_params.get(key, default)
+        except Exception:
+            value = default
+        return default if value in (None, '') else value
+
+    _sort_col = str(_qp_get('sort_col', USER_LIST_DEFAULT_SORT_COL))
+    if _sort_col not in USER_LIST_COLUMNS:
+        _sort_col = USER_LIST_DEFAULT_SORT_COL
+    _sort_desc = str(_qp_get('sort_desc', '1')).lower() not in ('0', 'false', 'no')
+    try:
+        _init_size = int(_qp_get('size', 20))
+    except (TypeError, ValueError):
+        _init_size = 20
+    if _init_size not in (10, 20, 50, 100):
+        _init_size = 20
+    _init_q = str(_qp_get('q', ''))
 
     try:
         # 显示当前数据源信息（调试用）
@@ -523,10 +623,13 @@ def show_user_management():
         col1, col2 = st.columns([3, 1])
 
         with col1:
-            search_keyword = st.text_input("🔍 搜索用户", placeholder="输入用户ID或用户名")
+            # URL 回传搜索词：点列头整页导航后搜索条件不丢（key 避免与 URL 值冲突）
+            search_keyword = st.text_input("🔍 搜索用户", value=_init_q,
+                                           placeholder="输入用户ID或用户名")
 
         with col2:
-            page_size = st.selectbox("每页显示", [10, 20, 50, 100], index=1)
+            page_size = st.selectbox("每页显示", [10, 20, 50, 100],
+                                     index=[10, 20, 50, 100].index(_init_size))
 
         # 加载所有用户数据
         with st.spinner("正在从数据库加载用户数据..."):
@@ -549,15 +652,14 @@ def show_user_management():
         page_size = int(page_size)
 
         # 搜索 / 排序列 / 升降序 / 每页条数变化时，自动回到第 1 页
-        signature = (keyword, st.session_state.user_sort_col,
-                     st.session_state.user_sort_desc, page_size)
+        signature = (keyword, _sort_col, _sort_desc, page_size)
         if st.session_state.user_list_signature != signature:
             st.session_state.user_list_signature = signature
             st.session_state.user_page = 1
 
         users, total, total_pages, current_page, start_idx, end_idx = filter_sort_paginate_users(
-            all_users, keyword, st.session_state.user_sort_col,
-            st.session_state.user_sort_desc, st.session_state.user_page, page_size
+            all_users, keyword, _sort_col, _sort_desc,
+            st.session_state.user_page, page_size
         )
         # 页码越界时回写纠正后的页码，保证状态与展示一致
         st.session_state.user_page = current_page
@@ -565,45 +667,16 @@ def show_user_management():
         st.info(f"共找到 {total} 个用户，第 {current_page}/{total_pages} 页，本页显示第 {start_idx + 1}-{end_idx} 条")
 
         if users:
-            # 显示用户列表
-            user_data = []
-            for user in users:
-                # [NEW] 用户名：已绑定账号的用户显示用户名，未绑定显示“未绑定”
-                username = str(user.get('username') or '').strip()
-                user_data.append({
-                    "用户ID": user.get('user_id', '-'),
-                    "剩余段落": user.get('paragraphs_remaining', 0),
-                    "已用段落": get_used_paragraphs(user),
-                    "总转换数": user.get('total_converted', 0),
-                    "余额": user.get('balance', 0.0),
-                    "状态": "✅ 活跃" if user.get('is_active', True) else "❌ 禁用",
-                    "注册时间": format_datetime(user.get('created_at', '')),
-                    # [NEW 2026-10-29] 补「最后登录」列。此前列表只有注册时间，
-                    # 想核对看板「今日新增」却没处可看，只能把注册时间误当登录日期。
-                    "最后登录": format_datetime(user.get('last_login', '')),
-                    "用户名": username if username else "未绑定"
-                })
-
-            # [2026-11-30 / Bug #032] 列头按钮替代表头：点击 → 服务器对全量用户
-            # 重新排序 → 再分页 → 静态表格展示。st.table 没有客户端表头排序，
-            # 不会再出现「点了表头只排本页」的假象。
-            st.caption("点击列头按钮按该列对全部用户排序，再次点击切换升序 / 降序；排序完成后才分页。")
-            sort_btn_cols = st.columns(len(USER_LIST_COLUMNS))
-            for i, col_name in enumerate(USER_LIST_COLUMNS):
-                active = (col_name == st.session_state.user_sort_col)
-                mark = (" ▼" if st.session_state.user_sort_desc else " ▲") if active else ""
-                with sort_btn_cols[i]:
-                    if st.button(col_name + mark, key=f"user_sort_btn_{i}",
-                                 use_container_width=True):
-                        if active:
-                            st.session_state.user_sort_desc = not st.session_state.user_sort_desc
-                        else:
-                            st.session_state.user_sort_col = col_name
-                            st.session_state.user_sort_desc = True
-                        st.session_state.user_page = 1
-                        st.rerun()
-
-            st.table(user_data, hide_index=True)
+            # [2026-12-03 / Bug #033] 真 <table> 渲染：列头是 <th><a>，点击写 URL 参数
+            # → 整页导航 → Python 对全量用户重新排序 → 再分页 → 渲染。
+            # 显示行构造集中在 build_user_table_rows（纯函数，测试共用同一实现）。
+            user_data = build_user_table_rows(users)
+            table_html, _sort_links = build_user_table_html(
+                user_data, _sort_col, _sort_desc,
+                {'q': keyword, 'size': page_size}
+            )
+            st.html(table_html)
+            st.caption("点击列头按该列对全部用户排序，再点切换升 / 降序；排序作用于全部用户后再分页。")
 
             # ==================== [NEW] 分页控件：上一页 / 下一页 ====================
             col_prev, col_pageinfo, col_next = st.columns([1, 2, 1])
