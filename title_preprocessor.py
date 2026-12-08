@@ -58,6 +58,76 @@ CHAPTER_PATTERN = re.compile(r'^\s*(第[一二三四五六七八九十百\d]+章
 # 45 字是实测分界：`test/混合标题.docx` 中 5 条候选全部 ≤38 字，其余长条款均超此线。
 SHORT_SENTENCE_MAX = 45
 
+# [2026-12-08] 手打「单级数字正文列表」整组排除（用户实测反馈）：
+# 识别阶段 HEADING_PATTERN 要求数字后必须有空白，于是 `1设备生产`、`2设备监造`
+# 不进候选，作者多敲一个空格的 `3 制作` 却进了候选、还默认勾选「转标题」。
+# 三行本是同一组列表项，不能只因空格差异单独挑一条。
+# 下面三条正则只用来「找列表组」，不参与标题级别推断：
+#   · 组首：行首单级纯数字（有无空格都算），正文首字符不能是数字/分隔符
+#     （排除 `3.1`、`（1）`、`1)`、`2024 年 6 月`）；
+#   · 子项：紧邻的 `（1）（2）` 说明这组是条款枚举；
+#   · 子标题：紧邻的 `3.1` 说明这组是章节号（保护 `1 概述`/`2 要求`）。
+_TEXT_LIST_ITEM_PATTERN = re.compile(
+    r'^\s*(\d{1,3})[ \t\u3000\xa0]*([^\d\s.．、)）\]】].*)$')
+_TEXT_LIST_CHILD_PATTERN = re.compile(r'^\s*[（(]\s*\d+\s*[）)]')
+_TEXT_LIST_SUBHEAD_PATTERN = re.compile(r'^\s*(\d+)[.．]\d+')
+
+
+def _text_list_item_indices(texts: List[str]) -> set:
+    """返回「手打单级数字正文列表」整组的段落索引集合。
+
+    为什么放在第二阶段入口而不是塞进 `_split_number`：`_split_number` 是逐段
+    纯函数，看不到上下文；而「同组连续性」必须跨段落判断。第一阶段已有自己的
+    单级编号连续性判据（`_has_child`），但分类阶段的第二遍扫描是「没进标题结果
+    就无条件补判」，把第一阶段正确排除的 `3 制作` 又捞了回来 —— 修在这里。
+    为什么只补第二阶段（2026-12-08 实测）：`3 制作` 不在 detect_headings 结果里，
+    只在 classify_headings 里出现，第一阶段无需改动，改了反而扩大回归面。
+
+    判据（保守，宁可少排除）：
+        1. 行首单级纯数字 1/2/3，有无空格都算；正文首字符不能是数字/分隔符；
+        2. 按文档顺序，序号连续（1→2→3）的归为一组；单条不成组；
+        3. 组内任一编号的**紧邻下一个非空段落**是 `（1）（2）` 列表子项 →
+           整组是正文条款列表，排除；
+        4. 若紧邻下一段是该编号的多级子标题（`3.1`）→ 视为章节组，保留。
+           只看紧邻段，避免把远处别的章节的 `（10）` 误当成本组子项。
+    """
+    singles = []
+    for idx, raw in enumerate(texts):
+        first = raw.split('\n', 1)[0] if raw else ''
+        m = _TEXT_LIST_ITEM_PATTERN.match(first)
+        if m:
+            singles.append((idx, int(m.group(1))))
+
+    groups: List[List[tuple]] = []
+    for item in singles:
+        if groups and groups[-1][-1][1] + 1 == item[1]:
+            groups[-1].append(item)
+        else:
+            groups.append([item])
+
+    excluded = set()
+    for group in groups:
+        if len(group) < 2:
+            continue
+        is_list = False
+        is_chapter = False
+        for idx, seq in group:
+            nxt = ''
+            for j in range(idx + 1, min(idx + 4, len(texts))):
+                if texts[j].strip():
+                    nxt = texts[j].split('\n', 1)[0].strip()
+                    break
+            if _TEXT_LIST_CHILD_PATTERN.match(nxt):
+                is_list = True
+            m = _TEXT_LIST_SUBHEAD_PATTERN.match(nxt)
+            if m and int(m.group(1)) == seq:
+                is_chapter = True
+        if is_list and not is_chapter:
+            for idx, _ in group:
+                excluded.add(idx)
+    return excluded
+
+
 # 已有标题样式名 -> 大纲级别
 HEADING_STYLE_LEVELS = {
     'heading 1': 1, 'heading 2': 2, 'heading 3': 3, 'heading 4': 4, 'heading 5': 5,
@@ -1148,6 +1218,11 @@ class TitlePreprocessor:
 
         index = _StyleIndex(doc)
         texts = [p.text for p in paragraphs]
+        # [2026-12-08] 手打单级数字列表整组排除：既拦第一阶段的候选，也拦第二阶段
+        # 的补判。`1 质保期…`/`2 系统质量保证` 这类条款组第一阶段凭远处的 1.x
+        # 被当成标题组收进来，靠第二阶段的拦截够不到，必须在 heads 上同步过滤。
+        list_item_idx = _text_list_item_indices(texts)
+        heads = [h for h in heads if h['index'] not in list_item_idx]
         resolver = _AutoNumberingResolver(doc)
         auto_info: Dict[int, Dict] = {}
         for i, para in enumerate(paragraphs):
@@ -1267,10 +1342,13 @@ class TitlePreprocessor:
         # 第二阶段：识别"没进标题结果"的段落 —— 漏检的深级编号、被误套标题样式的
         # 正文、以及带编号的正文长句。这里不再有"丢弃"，只有分类。
         head_idx = {h['index'] for h in heads}
+        # [2026-12-08] 手打单级数字列表（1设备生产 / 2设备监造 / 3 制作）整组排除：
+        # 第一阶段已正确挡住前两条，但这里「没进标题结果就补判」会把多敲了空格的
+        # `3 制作` 捞回来判漏检。按同组连续性整组排除，不能只因空格差异挑一条。
         for idx, para in enumerate(paragraphs):
             if progress_callback and idx % 25 == 0:
                 progress_callback(45 + int(55 * idx / total), 100)
-            if idx in head_idx:
+            if idx in head_idx or idx in list_item_idx:
                 continue
             text = texts[idx].strip()
             if not text:
