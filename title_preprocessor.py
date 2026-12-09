@@ -85,7 +85,8 @@ def _text_list_item_indices(texts: List[str]) -> set:
 
     判据（保守，宁可少排除）：
         1. 行首单级纯数字 1/2/3，有无空格都算；正文首字符不能是数字/分隔符；
-        2. 按文档顺序，序号连续（1→2→3）的归为一组；单条不成组；
+        2. 按文档顺序，序号连续（1→2→3）的归为一组；单条也单独判（2026-12-08
+           第二轮：`2 人员配置要求` 前后无相邻单级编号，但紧跟 `（1）一般要求`）；
         3. 组内任一编号的**紧邻下一个非空段落**是 `（1）（2）` 列表子项 →
            整组是正文条款列表，排除；
         4. 若紧邻下一段是该编号的多级子标题（`3.1`）→ 视为章节组，保留。
@@ -107,8 +108,10 @@ def _text_list_item_indices(texts: List[str]) -> set:
 
     excluded = set()
     for group in groups:
-        if len(group) < 2:
-            continue
+        # [2026-12-08 第二轮] 单条也判：青岛文档 `1.14 项目管理` 下的
+        # `2 人员配置要求` 前后没有相邻单级编号（前一条是 1.14.1、后一条在
+        # 别的章节），但紧跟 `（1）一般要求`，本质是条款列表不是标题。
+        # 上一版要求 len>=2 成组才排除，把它漏掉了。
         is_list = False
         is_chapter = False
         for idx, seq in group:
@@ -470,8 +473,13 @@ def _body_clause_reason(content: str, text: str = '') -> Optional[str]:
     t = (text or '').strip()
     if not c:
         return None
+    # [2026-12-08] 行尾冒号 + 短标签 → 小标题，不算正文特征。
+    # 用户实测 `功能简介：` / `规格说明：` / `制作说明：` 被判疑似条款；
+    # 冒号规则本是为 `1.1.1招标人：见投标须知前附表。` 这种冒号后带解释的正文设计的，
+    # 不能把冒号后无内容的短标签也扫进去。判定：冒号在结尾且整段 ≤10 字。
     if '：' in c or ':' in c:
-        return '含冒号，多为定义/缩略语列表'
+        if not (c[-1:] in ('：', ':') and len(c) <= 10):
+            return '含冒号，多为定义/缩略语列表'
     if c[-1:] in '。；' and len(c) > SHORT_SENTENCE_MAX:
         return '句子结尾的正文，不是标题'
     if _looks_like_body(c):
@@ -1355,6 +1363,11 @@ class TitlePreprocessor:
                 continue
             number, content, display = TitlePreprocessor._split_number(
                 texts[idx], auto_info.get(idx))
+            # [2026-12-08] 空内容跳过：`1.14.2 ` 这种只有编号、没有文字的占位段落，
+            # 第一阶段因 `if not content` 已拦掉，第二阶段却漏判成「深级编号 +
+            # 标题式短文本」（len('')=0 也满足 <=45），脚本里一并收窄。
+            if not content.strip():
+                continue
             if content and '\t' in content:
                 # 多列行（目录行、表格行）：`第一章  致投标人\t1`、`1.1 线路\t12`。
                 # 它们不是标题候选，也不该占「疑似条款」的名额 —— 直接不收。
