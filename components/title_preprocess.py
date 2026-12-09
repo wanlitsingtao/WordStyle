@@ -32,7 +32,7 @@ logger = logging.getLogger('WordStyle')
 
 # 识别引擎版本：参与结果缓存签名。识别规则一变就改这里，旧缓存自动失效，
 # 避免界面还显示上一版规则的结果（2026-11-05 起沿用这个约定）。
-_ENGINE_VER = '2026-12-09-num-break-v7'
+_ENGINE_VER = '2026-12-09-unify-mode-v8'
 
 # 标题文字长度过滤的默认阈值（用户 2026-11-06 指定：默认 20 字符）。
 DEFAULT_MAX_TITLE_CHARS = 20
@@ -46,6 +46,11 @@ DEFAULT_MAX_TITLE_CHARS = 20
 PAGE_SIZE_OPTIONS = [20, 50, 100, 200, 0]
 PAGE_ALL = 0
 DEFAULT_PAGE_SIZE = 50
+
+# 「统一输出形式」互斥单选（2026-12-09）。默认值 _UNIFY_PER_ITEM 保持现状。
+_UNIFY_PER_ITEM = '按逐条设置'
+_UNIFY_HEADING = '统一为标题样式'
+_UNIFY_OUTLINE = '统一为大纲级别'
 
 
 def _page_size_label(n: int) -> str:
@@ -402,6 +407,7 @@ def render_title_preprocess():
         st.session_state["to_show_body"] = False
         st.session_state["to_hide_suspect"] = False
         st.session_state["to_quick"] = True   # 误套默认勾选，开关同步为"已勾"
+        st.session_state["to_unify"] = _UNIFY_PER_ITEM  # 统一输出形式默认按逐条设置（2026-12-09）
         st.session_state["to_page"] = 0
         st.session_state["to_page_size"] = DEFAULT_PAGE_SIZE
         st.session_state["to_sel_epoch"] = 0
@@ -680,9 +686,78 @@ def _apply_misuse_toggle(items, suffix, on: bool):
                        action='降为正文' if on else None)
 
 
+def _is_outline_only(item) -> bool:
+    """「大纲待转样式」判据（纯函数，2026-12-09 用户拍板）：有大纲级别但不是 Heading 样式。
+
+    为什么按这两个字段判，而不是按类别：这类标题在引擎里 category=normal（有大纲级别
+    就算有标题身份），但它们的「标题身份」是假的——只有 w:outlineLvl、样式仍是 Normal，
+    目录抓不到、层级还可能全挤在同一级。用户实测样本里 28 条都是「无样式｜大纲级别 3」，
+    逻辑上却该是 H1/H2。
+
+        · outline_level 有值 → 段落带大纲级别（1-based，9=正文文本但本类候选里没有）
+        · is_heading_style=False → 样式不是 Heading N（真标题样式不在此列，不碰）
+
+    序号层级一律用引擎已算好的 detected_level，不按原大纲级别：1、→H1，1.1→H2。
+    """
+    return bool(item.get('outline_level')) and not item.get('is_heading_style')
+
+
+def _apply_unify_mode(items, suffix, mode: str):
+    """「统一输出形式」单选：批量勾选所有「正常标题 + 漏检」并设对应动作。
+
+    用户 2026-12-09 拍板：选「统一为标题样式 / 统一为大纲级别」时，不管原来的
+    勾选状态，把所有引擎认定为标题的条目（normal + missing）全部勾选，处理方式
+    设为「转为 H{detected_level}」。真正的样式 vs 大纲级别之分在 apply_changes
+    的 title_mode 参数里落实，这里只负责"全勾 + 定级"。
+
+        · 按逐条设置（默认）：不动任何勾选/动作，保持现状；
+        · 两个统一模式：全勾 + 定级，逐条仍可再微调级别与编号。
+
+    为什么只选 normal + missing：这是引擎认定为标题的两类。疑似条款、
+    正文条款、误套都不是标题（用户明确不参与统一），一概不碰。
+    """
+    _bump_epoch()
+    if mode == _UNIFY_PER_ITEM:
+        return
+    for it in items:
+        if it['category'] not in (CATEGORY_MISSING, CATEGORY_NORMAL):
+            continue
+        _set_row_state(it['index'], suffix, checked=True,
+                       action=f"转为 H{it['detected_level']}")
+
+
 def _render_toolbar(items, rows, sig, temp_path):
     """批量操作 + 快速选择 + 处理按钮。"""
     suffix = hashlib.md5(str(sig).encode('utf-8')).hexdigest()[:8]
+
+    # 「统一输出形式」互斥单选（2026-12-09 用户拍板，放在按钮区之上）：
+    #   · 仅当源文档存在「有大纲级别但非 Heading 样式」的标题时可用；
+    #     否则灰掉（那种文档本来就是标准 Heading，不存在这个问题）。
+    #   · 三选一：按逐条设置（默认，行为与现状完全相同）/ 统一为标题样式 /
+    #     统一为大纲级别。后两者互斥，选中即自动勾选所有「正常标题+漏检」，
+    #     处理方式设为对应逻辑层级（detected_level），仍可逐条微调。
+    #   · 切换选项会改勾选/动作，必须 bump epoch 强制重挂 ALL 模式编辑器。
+    has_outline_only = any(_is_outline_only(it) for it in items)
+
+    def _on_unify_change():
+        _apply_unify_mode(items, suffix,
+                          st.session_state.get("to_unify", _UNIFY_PER_ITEM))
+
+    st.radio(
+        "标题输出形式",
+        options=[_UNIFY_PER_ITEM, _UNIFY_HEADING, _UNIFY_OUTLINE],
+        key="to_unify",
+        on_change=_on_unify_change,
+        disabled=not has_outline_only,
+        help=("源文档没有「大纲级别但非标题样式」的标题时，此选项不可用——"
+              "那种文档的标题已是标准样式，无需统一。"
+              if not has_outline_only else
+              "「按逐条设置」= 保持现状，自己逐条勾选与设定。"
+              "「统一为标题样式」= 自动勾选所有正常标题与漏检，套 Heading N（目录可抓）。"
+              "「统一为大纲级别」= 同样全勾，但只设大纲级别、保留原视觉格式"
+              "（目录抓不到，需按大纲级别生成）。两者互斥；级别按编号逻辑（1、→H1，1.1→H2），"
+              "仍可逐条微调；疑似条款/正文条款/误套不受影响。"),
+    )
 
     col_re, col_go = st.columns([1, 2])
     with col_re:
@@ -716,6 +791,9 @@ def _render_toolbar(items, rows, sig, temp_path):
         if st.button("恢复默认勾选", key="to_reset_sel", use_container_width=True):
             # 默认已含误套（2026-11-11），开关同步置勾选状态，避免"显示未勾、实际已勾"。
             st.session_state["to_quick"] = True
+            # 统一输出形式复位为「按逐条设置」（2026-12-09），否则会出现
+            # 「单选勾着统一模式、条目却被重置成逐条默认」的状态不一致。
+            st.session_state["to_unify"] = _UNIFY_PER_ITEM
             _apply_preset(items, suffix, True)
             st.rerun(scope="fragment")
 
@@ -792,6 +870,10 @@ def _render_toolbar(items, rows, sig, temp_path):
     out_path = str(TEMP_DIR / f"title_organized_{st.session_state.get('user_id', 'default')}.docx")
     # 文件名要在主线程取出：后台线程里读 st.session_state 拿不到会话上下文。
     source_name = getattr(st.session_state.get("title_organize_uploader"), "name", "source.docx")
+    # 统一输出形式：在主线程取值（后台线程读不到 session_state），映射成引擎的
+    # title_mode。只有选了统一模式才传 outline，否则 heading（现有行为）。
+    unify_mode = st.session_state.get("to_unify", _UNIFY_PER_ITEM)
+    title_mode = 'outline' if unify_mode == _UNIFY_OUTLINE else 'heading'
     gen = _title_task.start(len(changes))
 
     def _work():
@@ -800,7 +882,8 @@ def _render_toolbar(items, rows, sig, temp_path):
                 _title_task.update(gen, done, total)
 
             summary = TitlePreprocessor.apply_changes(
-                temp_path, out_path, changes, progress_callback=_on_progress)
+                temp_path, out_path, changes, progress_callback=_on_progress,
+                title_mode=title_mode)
             _title_task.finish(gen, result={
                 "path": out_path,
                 "name": f"标题整理_{source_name}",
