@@ -678,6 +678,60 @@ def _inherit_suspect_from_prev_sibling(items: List[Dict]) -> List[int]:
     return changed
 
 
+def _mark_embedded_number_break(items: List[Dict]) -> List[int]:
+    """识别「嵌入断裂段」：编号前缀 A → B → A，中间段判为疑似条款。
+
+    用户 2026-12-09 拍板的规则。真实样本（青岛5号线技术要求.docx）：
+        `1.15.3 安装管理` → `3.1安装`/`3.2安装督导`/`3.3测试` → `1.15.4 调试`
+    这三条嵌在 1.15.3 内部，编号前缀却从 1 突变到 3 又跳回 1；当前还被建议
+    转成 H2（比包裹它的 1.15.3 的 H3 还高一级），一键转换会打乱大纲。
+    同类还有 `26.17 设计及联络…`（前后都是 1.x 段）。
+
+    为什么不用「父级编号缺失」判据（实测会大面积误伤）：
+        全文 38 条父级缺失的多级编号里，35 条是正常章节标题（1.1、2.1…
+        父级「1」「2」本来就没有独立标题行），只有 3 条是真错乱。
+        「前后段前缀相同、中间段前缀不同」才是「嵌入」的可靠特征。
+
+    只做「漏检 → 疑似条款」单向改判；已是正常标题/误套/正文条款的一概不动，
+    已经是疑似条款的也不重复处理。中间段超过 5 条时跳过，避免把正常大段
+    （如分章节各自从 1 编号的文档里 1.x → 2.x → 1.x）误判。
+
+    返回被改判的 index 列表（供测试与日志断言）。
+    """
+    numbered = [it for it in items if '.' in (it.get('number') or '')]
+    runs = []  # [(prefix, start_pos, end_pos)]，按文档顺序连续同前缀
+    for pos, it in enumerate(numbered):
+        prefix = it['number'].split('.')[0]
+        if runs and runs[-1][0] == prefix:
+            runs[-1] = (prefix, runs[-1][1], pos)
+        else:
+            runs.append((prefix, pos, pos))
+
+    changed: List[int] = []
+    for k in range(1, len(runs) - 1):
+        prev_prefix, _, _ = runs[k - 1]
+        cur_prefix, start, end = runs[k]
+        next_prefix, _, _ = runs[k + 1]
+        if prev_prefix != next_prefix or cur_prefix == prev_prefix:
+            continue
+        if end - start + 1 > 5:
+            continue
+        for it in numbered[start:end + 1]:
+            if it.get('category') != CATEGORY_MISSING:
+                continue
+            it['category'] = CATEGORY_SUSPECT
+            it['suggestion'] = ACTION_KEEP
+            it['confidence'] = 'medium'
+            # 整组覆盖：原「转标题」依据会与最终建议矛盾。
+            it['reasons'] = [
+                '带标题编号但没有标题格式（无标题样式、无大纲级别）',
+                f'编号前缀「{cur_prefix}」与上下文「{prev_prefix}」断裂（前后段均为「{prev_prefix}」）',
+                '编号错乱、位置可疑，建议保持不动、人工确认',
+            ]
+            changed.append(it['index'])
+    return changed
+
+
 class _AutoNumberingResolver:
     """按文档顺序还原 Word 自动编号（`w:numPr`）的可见编号文本。
 
@@ -1480,6 +1534,9 @@ class TitlePreprocessor:
         # 「上一条」指文档顺序上的上一条同父级编号候选，不是判定过程中的上一条。
         # 放在分类完成之后而不是塞进 `_classify_non_heading()`：那个函数是逐条
         # 纯函数、被两个阶段共用，加状态会让两阶段口径重新分叉。
+        # 2026-12-09 先跑「嵌入断裂段」再跑「同父级继承」：断裂段改判后的条目
+        # 会成为后续条目的锚点，顺序反过来会让链式继承漏判。
+        _mark_embedded_number_break(items)
         _inherit_suspect_from_prev_sibling(items)
 
         for it in items:
