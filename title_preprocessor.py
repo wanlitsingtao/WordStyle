@@ -36,6 +36,34 @@ HEADING_PATTERN = re.compile(r'^\s*(\d+(?:\.\d+)*)[ \t\u3000\xa0]+([^\t]*)$')
 # 排除 "5.1.10信息化管理\t175" 这类目录行）。
 HEADING_PATTERN_NOSEP = re.compile(r'^\s*(\d+(?:\.\d+){2,})([^\d\s\t].*)$')
 
+# [2026-12-09] 无空格「两级」编号标题：`3.1安装` / `2.1本项目供货范围` 这类。
+# 原 NOSEP 只认三级以上，是因为两级无空格会撞上 `3.5万元/台`、`2.4G天线` 这类
+# 数值+单位。这里单独放宽两级，但把首字符限定为中文，并由 _NOSEP_UNIT_PREFIX
+# 挡掉常见量词/单位前缀；三/四级仍走原 HEADING_PATTERN_NOSEP，不受影响。
+NOSEP_LEVEL2_PATTERN = re.compile(r'^\s*(\d+\.\d+)([\u4e00-\u9fff][^\t]*)$')
+_NOSEP_UNIT_PREFIX = re.compile(
+    r'^(万元|万|亿元|亿|千|百|十|元|角|分|米|厘米|毫米|km|cm|mm|kg|g|G|M|T|kW|W|V|A|%|℃)')
+
+
+def match_heading_number(line: str):
+    """统一编号匹配入口：数字后有空白 → 任意级数；无空格 → 三级以上或受控两级。
+
+    为什么收成一个函数（2026-12-09）：识别阶段与分类第二阶段各有一次
+    `HEADING_PATTERN.match(...) or HEADING_PATTERN_NOSEP.match(...)`，
+    两处口径必须一致，否则会出现"第一阶段没识别、第二阶段补判"的错位。
+    返回 re.Match 或 None，调用方仍用 group(1)/group(2)。
+    """
+    m = HEADING_PATTERN.match(line)
+    if m:
+        return m
+    m = HEADING_PATTERN_NOSEP.match(line)
+    if m:
+        return m
+    m = NOSEP_LEVEL2_PATTERN.match(line)
+    if m and not _NOSEP_UNIT_PREFIX.match(m.group(2)):
+        return m
+    return None
+
 # 纯日期行（"2024 年 6 月"、"2024年6月30日"、"2024 年"）。
 # 为什么要单独排除（2026-11-11 用户实测反馈）：`HEADING_PATTERN` 把行首数字当编号，
 # "2024 年 6 月" 因此被切成「编号 2024 + 标题文字 年 6 月」——内容首字符是"年"，
@@ -881,8 +909,7 @@ class TitlePreprocessor:
             # 详见 _DATE_ONLY_PATTERN 的说明。识别/分类两阶段都从这里过，只需拦一次。
             if _DATE_ONLY_PATTERN.match(first_line):
                 continue
-            m = (HEADING_PATTERN.match(first_line)
-                 or HEADING_PATTERN_NOSEP.match(first_line))
+            m = match_heading_number(first_line)
             if not m:
                 continue
             number_part = m.group(1)
@@ -1193,8 +1220,7 @@ class TitlePreprocessor:
         # 返回 None 后，调用方的 `number is None` 分支会把它当普通正文跳过（非标题格式时）。
         if _DATE_ONLY_PATTERN.match(first_line):
             return None, raw.strip(), raw.strip()
-        m = (HEADING_PATTERN.match(first_line)
-             or HEADING_PATTERN_NOSEP.match(first_line))
+        m = match_heading_number(first_line)
         if m:
             return m.group(1), m.group(2).strip(), first_line.strip()
         m = CHAPTER_PATTERN.match(first_line)
