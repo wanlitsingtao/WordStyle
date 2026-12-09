@@ -42,8 +42,9 @@ def render_style_cleanup():
         "仅保留实际使用的样式，降低样式映射配置复杂度。"
     )
     st.caption(
-        "样式清单与「📊 配置样式映射」的模板样式列表同源同序（真实段落样式 + "
-        "「样式 + 直接格式」快照），两处看到的条目完全一致。"
+        "清单覆盖模板全部样式类型（段落 / 字符 / 表格 / 列表），再加"
+        "「样式 + 直接格式」快照。其中段落样式与快照同「📊 配置样式映射」下拉"
+        "同源同序；字符 / 表格 / 列表样式仅在精简清单中出现（转换目标仍只用段落样式）。"
     )
 
     user_id = st.session_state.get('user_id', 'default')
@@ -164,8 +165,12 @@ def render_style_cleanup():
             )
 
     st.caption(
-        f"总样式 = 真实样式 {analysis.get('total', 0)} + 格式快照 {snapshot_count}；"
-        "「使用 / 未使用 / 可清理」只统计真实样式（快照不可删除）。"
+        f"总样式 = 全部真实样式 {analysis.get('total_all_styles', analysis.get('total', 0))}"
+        f" + 格式快照 {snapshot_count}（段落 {analysis.get('type_counts', {}).get('段落', 0)} / "
+        f"字符 {analysis.get('type_counts', {}).get('字符', 0)} / "
+        f"表格 {analysis.get('type_counts', {}).get('表格', 0)} / "
+        f"列表 {analysis.get('type_counts', {}).get('列表', 0)}）；"
+        "「使用 / 未使用 / 可清理」统计全部真实样式，快照不可删除。"
     )
 
     st.markdown("---")
@@ -273,7 +278,7 @@ def render_style_cleanup():
         st.markdown("---")
         if snapshot_count:
             st.caption(
-                f"清单与「样式映射」一致：真实样式在前，其后是 {snapshot_count} 个"
+                f"真实样式在前（段落 → 字符 → 表格 → 列表），其后是 {snapshot_count} 个"
                 "「样式 + 直接格式」快照（🔒 不可删除，仅作提示；"
                 "使用次数 = 该格式组合在文档中出现的段落数）。"
             )
@@ -311,7 +316,9 @@ def render_style_cleanup():
                         st.markdown(f"🔒 {s['name']}")
                     else:
                         lock = "🔒" if s["protected"] else ""
-                        st.markdown(f"{lock} {s['name'] or sid}")
+                        style_type = s.get("type") or "段落"
+                        tag = "" if style_type == "段落" else f"〔{style_type}〕"
+                        st.markdown(f"{lock} {s['name'] or sid}{tag}")
                 with c_status:
                     # 与内置样式同一套写法：先给「使用 / 未使用」，再用括号注明条目种类
                     status = "使用" if s["usage_count"] > 0 else "未使用"
