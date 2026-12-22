@@ -175,6 +175,117 @@ def _render_bind_gzh():
         )
 
 
+# ==================== 图片验证码（2026-12-16）====================
+# 用户拍板：绑定弹窗 + 登录弹窗都加；api 模式由后端签发 challenge 并在
+# /bind、/login 校验，supabase/local 模式在 Streamlit 服务端本地判。
+# 关键纪律：提交时**绝不重新签发**验证码，否则用户输入的码永远对不上；
+# 只在「首次进入 / 点换一张 / 校验失败 / 弹窗关闭」这几个时机轮换。
+
+def _captcha_state_key(prefix: str) -> str:
+    return f'{prefix}_captcha_challenge'
+
+
+def _captcha_error_key(prefix: str) -> str:
+    return f'{prefix}_captcha_error'
+
+
+def _current_captcha(prefix: str):
+    """取当前弹窗的 challenge；缺失或过期才签发新的。"""
+    from components.captcha import issue_challenge
+    key = _captcha_state_key(prefix)
+    ch = st.session_state.get(key)
+    if ch is None or ch.expired:
+        try:
+            from config import DATA_SOURCE, BACKEND_URL
+            backend_url = BACKEND_URL if DATA_SOURCE == 'api' else None
+        except Exception:
+            backend_url = None
+        ch = issue_challenge(backend_url)
+        st.session_state[key] = ch
+    return ch
+
+
+def _rotate_captcha(prefix: str):
+    st.session_state.pop(_captcha_state_key(prefix), None)
+    st.session_state.pop(f'{prefix}_captcha_input', None)
+
+
+def _rerun_fragment_or_app(force_app: bool = False):
+    """弹窗内刷新优先用 fragment rerun，避免 app rerun 叠加出两个弹窗。
+
+    [2026-12-21] 用户实测：登录密码错误后验证码刷新，但连续两次提交后
+    出现两个相同的登录框叠加，之后才能正常登录。根因是 `_fail_captcha` /
+    「换一张」用 app-scope `st.rerun()`：dialog 本身是 fragment，在 fragment
+    内触发 app rerun 会重新调用 dialog 函数，而旧 fragment 内容未清除 →
+    两个弹窗叠加。改 fragment rerun 只重跑 dialog 自身，不会叠加。
+
+    仅在 fragment rerun 上下文里 scope="fragment" 才合法；AppTest/首次执行
+    会抛 StreamlitInvalidLayoutContextError，故加 try/except 兜底回退 app rerun。
+    真正要关闭弹窗（成功 / 取消）必须用 app-scope（force_app=True），
+    否则 dialog 函数仍被调用、弹窗关不掉。
+    """
+    if not force_app:
+        try:
+            st.rerun(scope="fragment")
+            return
+        except Exception:
+            pass
+    st.rerun()
+
+
+def _render_captcha_row(prefix: str):
+    """在 st.form 内渲染验证码图片 + 输入框，返回 (challenge, 用户输入)。
+
+    [2026-12-21] 验证码清空由登录 form 的 `clear_on_submit=True` 保证（真机实测
+    Streamlit 1.63 里 form 提交后 widget 值由前端持有，pop session_state 和动态
+    key 都无法清空已填验证码）。这里保留固定 key，勿改成 challenge_id 动态 key ——
+    实测动态 key 会让 clear_on_submit 清不掉（新 key 被前端按位置回填旧值）。
+    """
+    ch = _current_captcha(prefix)
+    col_img, col_in = st.columns([1, 1])
+    with col_img:
+        st.image(ch.image_bytes, width=168)
+    with col_in:
+        user_input = st.text_input(
+            "图片验证码", placeholder="输入图中字符",
+            key=f'{prefix}_captcha_input', max_chars=8)
+    return ch, user_input
+
+
+def _pop_captcha_error(prefix: str):
+    """轮换验证码会触发 rerun，错误提示必须过一次 session_state。"""
+    msg = st.session_state.pop(_captcha_error_key(prefix), None)
+    if msg:
+        st.error(msg)
+
+
+def _fail_captcha(prefix: str, msg: str):
+    """验证码错 / 后端提交失败：轮换图片 + 保留提示 + 只重跑弹窗。
+
+    [2026-12-21] 用 fragment rerun（带 app 兜底）而非 app-scope rerun：
+    dialog 是 fragment，app rerun 会重新调用 dialog 函数、叠加出两个登录框。
+    只在弹窗内刷新内容时用 fragment；关弹窗才用 app-scope（见 _clear_* + rerun）。
+    """
+    _rotate_captcha(prefix)
+    st.session_state[_captcha_error_key(prefix)] = msg
+    _rerun_fragment_or_app()
+
+
+def _check_captcha_or_fail(prefix: str, ch, user_input) -> dict:
+    """本地模式立即校验；api 模式返回透传字段，交给后端校验。
+
+    返回 captcha_payload（api 模式有值，本地模式为空 dict）。
+    校验不通过时会轮换验证码并 rerun，调用方后续代码不会执行。
+    """
+    from components.captcha import verify_local, captcha_payload
+    payload = captcha_payload(ch, user_input)
+    if not payload:
+        ok, err = verify_local(ch, user_input)
+        if not ok:
+            _fail_captcha(prefix, err)
+    return payload
+
+
 def _clear_bind_dialog():
     """关闭绑定弹窗并清空输入。
 
@@ -184,6 +295,8 @@ def _clear_bind_dialog():
     st.session_state.show_bind_dialog = False
     for k in ('bind_username_input', 'bind_password_input', 'bind_password2_input'):
         st.session_state.pop(k, None)
+    _rotate_captcha('bind')
+    st.session_state.pop(_captcha_error_key('bind'), None)
 
 
 @st.dialog("🔗 绑定账号", width="large", on_dismiss=_clear_bind_dialog)
@@ -202,6 +315,7 @@ def _render_bind_dialog(device_fingerprint):
     from account_manager import create_account_manager
 
     st.markdown(_BIND_DIALOG_CSS, unsafe_allow_html=True)
+    _pop_captcha_error('bind')
 
     with st.container(key="bind_two_col"):
         col_form, col_qr = st.columns([1.5, 1], gap="large")
@@ -227,39 +341,54 @@ def _render_bind_dialog(device_fingerprint):
                     key="bind_password2_input"
                 )
 
-                col_b1, col_b2 = st.columns(2)
+                bind_captcha, bind_captcha_input = _render_captcha_row('bind')
+
+                col_b1, col_b2, col_b3 = st.columns(3)
                 with col_b1:
                     submitted_bind = st.form_submit_button(
                         "✅ 确定", use_container_width=True, type="primary")
                 with col_b2:
+                    refreshed_bind = st.form_submit_button(
+                        "🔄 换一张", use_container_width=True)
+                with col_b3:
                     cancelled_bind = st.form_submit_button("取消", use_container_width=True)
 
         # 右栏：公众号二维码（关注入口），与表单并列展示，不参与提交
         with col_qr:
             _render_bind_gzh()
 
+    if refreshed_bind:
+        _rotate_captcha('bind')
+        _rerun_fragment_or_app()   # 只刷新弹窗，避免叠加两个绑定框
+
     if cancelled_bind:
         _clear_bind_dialog()
         st.rerun()          # 必须全量 rerun：不调用 dialog 才会真正关掉弹窗
 
     if submitted_bind:
+        # 先校验图片验证码：本地模式在此判，api 模式把 challenge 交给后端判。
+        # 失败会轮换验证码并 rerun，下面的分支不会执行。
+        captcha = _check_captcha_or_fail('bind', bind_captcha, bind_captcha_input)
         if bind_password != bind_password2:
             st.error("两次输入的密码不一致")
         elif not bind_username or not bind_password:
             st.error("用户名和密码不能为空")
         else:
             mgr = create_account_manager()
-            success, msg = mgr.bind_account(device_fingerprint, bind_username, bind_password)
+            success, msg = mgr.bind_account(device_fingerprint, bind_username, bind_password,
+                                            captcha=captcha)
             if success:
                 st.session_state.logged_in_username = bind_username.strip()
                 st.session_state.logged_in_user_id = app_state.get_user_id()
                 st.session_state.sidebar_user_data = None
                 _remember_login(device_fingerprint, app_state.get_user_id(), bind_username.strip())
                 _clear_bind_dialog()
-                st.success(msg + " 已自动登录。")
+                # 同登录弹窗：成功消息存 session_state，由 render_sidebar 在 dialog 外弹出
+                st.session_state['auth_success_msg'] = msg + " 已自动登录。"
                 st.rerun()
             else:
-                st.error(msg)
+                # challenge 已被后端消费，必须换一张新图（含用户名重复等失败）
+                _fail_captcha('bind', msg)
 
 
 def _remember_login(device_fp: str, user_id: str, username: str):
@@ -286,11 +415,27 @@ def _forget_login(device_fp: str):
         logger.warning(f"[LOGIN] 登录态清除跳过: {e}")
 
 
+# [2026-12-22] 登录表单提交的「待登录」载荷，交给不渲染 form 的短路帧处理。
+_LOGIN_PENDING_KEY = '_login_submit_pending'
+
+
+def _apply_login_success(device_fingerprint: str, username: str, user_id: str):
+    """登录成功后统一写入登录态（提交帧与短路帧共用）。"""
+    st.session_state.logged_in_username = username.strip()
+    st.session_state.logged_in_user_id = user_id
+    app_state.set_user_id(user_id)
+    st.session_state.sidebar_user_data = None
+    _remember_login(device_fingerprint, user_id, username.strip())
+
+
 def _clear_login_dialog():
     """关闭登录弹窗并清空输入（理由同 _clear_bind_dialog）。"""
     st.session_state.show_login_dialog = False
     for k in ('login_username_input', 'login_password_input'):
         st.session_state.pop(k, None)
+    _rotate_captcha('login')
+    st.session_state.pop(_captcha_error_key('login'), None)
+    st.session_state.pop(_LOGIN_PENDING_KEY, None)
 
 
 @st.dialog("🔑 账号登录", on_dismiss=_clear_login_dialog)
@@ -302,53 +447,115 @@ def _render_login_dialog(device_fingerprint):
     """
     from account_manager import create_account_manager
 
-    st.markdown("使用已绑定的用户名和密码登录。")
-    with st.form("login_account_form"):
-        login_username = st.text_input(
-            "用户名",
-            placeholder="输入已绑定的用户名",
-            key="login_username_input"
-        )
-        login_password = st.text_input(
-            "密码",
-            type="password",
-            placeholder="输入登录密码",
-            key="login_password_input"
-        )
+    # [2026-12-22] 「短路帧」：登录动作不在渲染 form 的那次 run 里执行。
+    # 真机逐帧取证（temp/_probe_8501_successpath_frames.py）结论：
+    # dialog 是 fragment，内容跨 rerun additive（dialog_decorator.py:185）。
+    # 成功路径用 app-scope st.rerun() 时，本次 run 挂载的 form 会与上一轮残留
+    # 的 form 叠加 → 提交后约 0.75~1.5s 出现 stForm=2 且两张同 challenge
+    # 验证码图（正是用户截图），约 5s 后 app rerun 到达才关闭。失败路径走
+    # fragment rerun 会清旧 delta，所以始终单框。st.empty() 占位容器与
+    # _form_holder.empty() 都挡不住这种跨 run 的 additive 叠加（已实测无效）。
+    # 解法：提交时只把载荷存 session_state 并 fragment rerun（清旧 form delta），
+    # 下一帧在**不渲染 form** 的前提下完成登录、再 app rerun 关闭弹窗。
+    pending = st.session_state.pop(_LOGIN_PENDING_KEY, None)
+    if pending is not None:
+        mgr = create_account_manager()
+        success, msg, user_id = mgr.login_account(
+            pending['username'], pending['password'], captcha=pending.get('captcha'))
+        if success and user_id:
+            _apply_login_success(device_fingerprint, pending['username'], user_id)
+            _clear_login_dialog()
+            # 成功消息仍由 dialog 外的 render_sidebar 弹 toast（原因见下方注释）。
+            st.session_state['auth_success_msg'] = msg
+            st.rerun()          # 本帧无 form delta，app rerun 直接关闭弹窗
+        else:
+            # [2026-12-22] 失败提示与表单在**同一帧**渲染，不再多触发一轮
+            # fragment rerun。用户反馈「先清空文本框、约 1 秒后才出错误提示」：
+            # 清空是 clear_on_submit 的前端立即行为，提示必须等后端登录校验；
+            # 严格让提示先于清空做不到，但可把提示提前一轮（少一次 rerun），
+            # 缩小「空框且无反馈」的窗口。这里只轮换 + 写提示，不 return，
+            # 继续往下走 _pop_captcha_error() 与表单渲染。
+            _rotate_captcha('login')
+            st.session_state[_captcha_error_key('login')] = msg
 
-        col_l1, col_l2 = st.columns(2)
-        with col_l1:
-            submitted_login = st.form_submit_button(
-                "✅ 登录", use_container_width=True, type="primary")
-        with col_l2:
-            cancelled_login = st.form_submit_button("取消", use_container_width=True)
+    _pop_captcha_error('login')
+    st.markdown("使用已绑定的用户名和密码登录。")
+    # [2026-12-21] clear_on_submit：提交后清空用户名/密码/验证码全部输入框。
+    # 真机实测 Streamlit 1.63 里 form 提交后 widget 值由前端持有，单靠
+    # `_rotate_captcha` 的 pop session_state（及动态 key）都无法清空已填验证码 ——
+    # 用户密码错误后验证码图刷新了、旧码还在，必须手动删。clear_on_submit 是
+    # 唯一实测可靠的清空方式。提交时三值已读入变量，清空发生在下次 rerun，
+    # 不影响本次校验。
+    # [2026-12-21] dialog 内容由 @st.fragment 包装、挂在 event_dg 上，
+    # delta 跨 rerun additive 累加（dialog_decorator.py:89-113 / :185）。
+    # 实测现象：说明文字只有一份，但 form 容器被重复挂载成两份（用户截图）。
+    # 用固定占位容器包住 form，保证每次 dialog 重跑是「覆盖」而非「追加」。
+    _form_holder = st.empty()
+    with _form_holder.container():
+        with st.form("login_account_form", clear_on_submit=True):
+            login_username = st.text_input(
+                "用户名",
+                placeholder="输入已绑定的用户名",
+                key="login_username_input"
+            )
+            login_password = st.text_input(
+                "密码",
+                type="password",
+                placeholder="输入登录密码",
+                key="login_password_input"
+            )
+
+            login_captcha, login_captcha_input = _render_captcha_row('login')
+
+            col_l1, col_l2, col_l3 = st.columns(3)
+            with col_l1:
+                submitted_login = st.form_submit_button(
+                    "✅ 登录", use_container_width=True, type="primary")
+            with col_l2:
+                refreshed_login = st.form_submit_button(
+                    "🔄 换一张", use_container_width=True)
+            with col_l3:
+                cancelled_login = st.form_submit_button("取消", use_container_width=True)
+
+    if refreshed_login:
+        _rotate_captcha('login')
+        _rerun_fragment_or_app()   # 只刷新弹窗，避免叠加两个登录框
 
     if cancelled_login:
         _clear_login_dialog()
         st.rerun()
 
     if submitted_login:
+        captcha = _check_captcha_or_fail('login', login_captcha, login_captcha_input)
         if not login_username or not login_password:
             st.error("用户名和密码不能为空")
         else:
-            mgr = create_account_manager()
-            success, msg, user_id = mgr.login_account(login_username, login_password)
-            if success and user_id:
-                st.session_state.logged_in_username = login_username.strip()
-                st.session_state.logged_in_user_id = user_id
-                app_state.set_user_id(user_id)
-                st.session_state.sidebar_user_data = None
-                _remember_login(device_fingerprint, user_id, login_username.strip())
-                _clear_login_dialog()
-                st.success(msg)
-                st.rerun()
-            else:
-                st.error(msg)
+            # [2026-12-22] 不在渲染 form 的这次 run 里登录并 app rerun（会叠加双框，
+            # 原因见函数开头短路帧注释）。把载荷交给短路帧：先 fragment rerun
+            # 清掉旧 form delta，再在不渲染 form 的帧里登录、关闭弹窗。
+            # 成功消息仍由 dialog 外的 render_sidebar 弹 toast：dialog 内 st.success
+            # 会随 app-scope rerun 与表单一起残留，dialog 内 st.toast 的 fragment
+            # delta 会被 app rerun 清掉（真机实测不显示）；st.toast 是
+            # has_one_shot_effect 的一次性浮层、不产生布局容器，不会破坏
+            # ui_theme.py:132 的「页面标题必须紧跟 render_sidebar()」偏移标定。
+            st.session_state[_LOGIN_PENDING_KEY] = {
+                'username': login_username,
+                'password': login_password,
+                'captcha': captcha,
+            }
+            _rerun_fragment_or_app()
 
 
 def render_sidebar(active_page: str = "conversion"):
     """渲染共享侧边栏内容（用户信息 / 账号 / 功能导航 / 宣传图 / 反馈 / 版本）"""
     from config import APP_VERSION
+
+    # [2026-12-21] 登录/绑定成功提示在 dialog 外弹出（原因见 _render_login_dialog）。
+    # pop 保证只显示一次；st.toast 是一次性浮层、不产生布局容器，
+    # 不会影响 ui_theme.py 依赖的「页面标题紧跟 render_sidebar()」偏移量。
+    _auth_msg = st.session_state.pop('auth_success_msg', None)
+    if _auth_msg:
+        st.toast(_auth_msg)
 
     st.markdown(
         """

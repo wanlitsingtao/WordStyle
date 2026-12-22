@@ -116,7 +116,8 @@ class AccountManager:
 
     # ==================== 公共 API ====================
 
-    def bind_account(self, device_fingerprint: str, username: str, password: str) -> Tuple[bool, str]:
+    def bind_account(self, device_fingerprint: str, username: str, password: str,
+                     captcha: Optional[dict] = None) -> Tuple[bool, str]:
         """
         将设备指纹绑定到用户名/密码。
 
@@ -124,6 +125,9 @@ class AccountManager:
             device_fingerprint: 设备指纹
             username: 用户名（不区分大小写）
             password: 明文密码
+            captcha: 图片验证码字段 {'challenge_id', 'captcha_code'}。
+                     [2026-12-16] 仅 api 模式需要透传给后端校验；local/supabase
+                     模式已在弹窗里本地判过，这里忽略即可（两轨签名保持不变）。
 
         Returns:
             (success, message)
@@ -139,15 +143,18 @@ class AccountManager:
         elif self.data_source == "supabase":
             return self._bind_supabase(device_fingerprint, username, username_lower, password)
         elif self.data_source == "api":
-            return self._bind_api(device_fingerprint, username, username_lower, password)
+            return self._bind_api(device_fingerprint, username, username_lower, password,
+                                  captcha or {})
 
-    def login_account(self, username: str, password: str) -> Tuple[bool, str, Optional[str]]:
+    def login_account(self, username: str, password: str,
+                      captcha: Optional[dict] = None) -> Tuple[bool, str, Optional[str]]:
         """
         使用用户名和密码登录。
 
         Args:
             username: 用户名
             password: 明文密码
+            captcha: 图片验证码字段，含义同 bind_account（仅 api 模式透传）
 
         Returns:
             (success, message, user_id_or_None)
@@ -161,7 +168,7 @@ class AccountManager:
         elif self.data_source == "supabase":
             return self._login_supabase(username_lower, password)
         elif self.data_source == "api":
-            return self._login_api(username_lower, password)
+            return self._login_api(username_lower, password, captcha or {})
 
     def unbind_account(self, device_fingerprint: str) -> Tuple[bool, str]:
         """
@@ -659,21 +666,25 @@ class AccountManager:
             logger.error(f"API 调用异常 {url}: {e}")
             return None
 
-    def _bind_api(self, device_fp: str, username: str, username_lower: str, password: str) -> Tuple[bool, str]:
-        result = self._call_api("POST", "/bind", {
+    def _bind_api(self, device_fp: str, username: str, username_lower: str, password: str,
+                  captcha: dict = None) -> Tuple[bool, str]:
+        payload = {
             "device_fingerprint": device_fp,
             "username": username,
             "password": password,
-        })
+        }
+        # [2026-12-16] 后端 /bind 会按 challenge_id 校验并一次性消费验证码
+        payload.update(captcha or {})
+        result = self._call_api("POST", "/bind", payload)
         if result:
             return result.get("success", False), result.get("message", "未知错误")
         return False, "后端服务暂不可用，请稍后重试"
 
-    def _login_api(self, username_lower: str, password: str) -> Tuple[bool, str, Optional[str]]:
-        result = self._call_api("POST", "/login", {
-            "username": username_lower,
-            "password": password,
-        })
+    def _login_api(self, username_lower: str, password: str,
+                   captcha: dict = None) -> Tuple[bool, str, Optional[str]]:
+        payload = {"username": username_lower, "password": password}
+        payload.update(captcha or {})
+        result = self._call_api("POST", "/login", payload)
         if result:
             return (
                 result.get("success", False),

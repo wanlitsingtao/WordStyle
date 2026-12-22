@@ -16,6 +16,7 @@ import hashlib
 import time
 
 from app.core.database import get_db
+from app.core import captcha as captcha_store
 from app.models import User
 from app.schemas import (
     AccountBindRequest, AccountLoginRequest, AccountUnbindRequest,
@@ -29,6 +30,16 @@ router = APIRouter()
 def _hash_password(password: str) -> str:
     """SHA-256 哈希"""
     return hashlib.sha256(password.encode('utf-8')).hexdigest()
+
+
+@router.post("/captcha/issue")
+def issue_captcha():
+    """签发图片验证码挑战，返回 challenge_id / code / ttl。
+
+    图片由前端 components/captcha.generate_image(code) 绘制；答案存后端，
+    /bind 与 /login 按 challenge_id 校验并一次性消费。
+    """
+    return captcha_store.issue()
 
 
 @router.post("/bind", response_model=AccountBindResponse)
@@ -47,6 +58,12 @@ def bind_account(req: AccountBindRequest, db: Session = Depends(get_db)):
 
     if not device_fp or not username or not password:
         return AccountBindResponse(success=False, message="设备指纹、用户名和密码不能为空")
+
+    # [2026-12-16] /api/account/* 是无需认证的公开接口，图片验证码必须在**这里**
+    # 校验，否则绕过弹窗直接 POST /bind 就能绑定成功，前端验证码形同虚设。
+    ok, err = captcha_store.consume(req.challenge_id, req.captcha_code)
+    if not ok:
+        return AccountBindResponse(success=False, message=err)
 
     # 检查设备是否已绑定
     existing_device = db.query(User).filter(
@@ -113,6 +130,11 @@ def login_account(req: AccountLoginRequest, db: Session = Depends(get_db)):
 
     if not username_lower or not password:
         return AccountLoginResponse(success=False, message="用户名和密码不能为空", user_id=None)
+
+    # [2026-12-16] 登录弹窗同样加了图片验证码，公开接口在此强制校验
+    ok, err = captcha_store.consume(req.challenge_id, req.captcha_code)
+    if not ok:
+        return AccountLoginResponse(success=False, message=err, user_id=None)
 
     user = db.query(User).filter(
         func.lower(User.username) == username_lower

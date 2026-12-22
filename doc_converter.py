@@ -2495,6 +2495,26 @@ class DocumentConverter:
                             self._add_ole_preview_image(pic_run, blob, fmt, page_width_emu, available_width_emu, emu_w, emu_h)
                             inserted = True
                             break
+                    # [2026-12-21] 独立 VML 图片（w:pict > v:shape > v:imagedata r:id）：
+                    # 与段落路径同源的漏网形态 —— 不在 w:object 里、也没有 a:blip，
+                    # 旧实现会误插「[OLE对象，请手动复制]」占位。按 r:id 取字节重新插入。
+                    # 用 id(容器) 去重：同一 w:pict 里的多个兄弟 v:shape 只处理一次。
+                    if not inserted:
+                        seen_containers = set()
+                        for shape in shapes:
+                            container = shape.getparent()
+                            if container is None or id(container) in seen_containers:
+                                continue
+                            seen_containers.add(id(container))
+                            result = self._extract_ole_preview(source_part, container)
+                            if result is not None:
+                                blob, emu_w, emu_h, fmt = result
+                                pic_run = new_para.add_run()
+                                self._add_ole_preview_image(pic_run, blob, fmt,
+                                                            page_width_emu, available_width_emu,
+                                                            emu_w, emu_h)
+                                inserted = True
+                                break
                 if not inserted:
                     # 无法提取预览图时回退占位提示
                     new_para.add_run("[OLE对象，请手动复制]")
@@ -2647,9 +2667,27 @@ class DocumentConverter:
                         new_para.add_run("[OLE对象，请手动复制]")
                         ole_fallback = True
                 elif run_has_vml:
-                    # 独立 VML 形状（非 OLE 预览）：run 级不复制其 XML（rId 不可搬），
-                    # 段落级由 _copy_paragraph_graphics 兜底搬移「无关系引用」的图形
-                    pass
+                    # [2026-12-21] 独立 VML 图片（w:pict > v:shape > v:imagedata r:id）：
+                    # 实测 H3C 生产情况介绍里的 EMF 流程图就是这种形态。它既没有
+                    # a:blip（普通图片通道扫不到），又因带 r:id 被 _is_copyable_graphic
+                    # 拒绝兜底，OLE 分支也只认 w:object —— 三条通道全错过，静默丢失。
+                    # 这里复用 OLE 预览提取：按 r:id 从源 part 取字节，重新插入目标
+                    # 文档（WMF/EMF 走 _insert_metafile_as_picture 原生插入），
+                    # 绝不把带 rId 的 XML 直接搬过去（新文档里 rId 无效）。
+                    inserted_vml = False
+                    for pict in run._element.findall('.//' + qn('w:pict')):
+                        result = self._extract_ole_preview(source_para.part, pict)
+                        if result is not None:
+                            blob, emu_w, emu_h, fmt = result
+                            pic_run = new_para.add_run()
+                            self._add_ole_preview_image(pic_run, blob, fmt, page_width_emu,
+                                                        available_width_emu, emu_w, emu_h)
+                            inserted_vml = True
+                            break
+                    if not inserted_vml:
+                        # 其余独立 VML 形状（无图片引用）：run 级不复制 XML，
+                        # 段落级由 _copy_paragraph_graphics 兜底搬移「无关系引用」的图形
+                        pass
                 elif run.text:
                     # 普通文本：复制文本及格式
                     new_run = new_para.add_run(run.text)

@@ -33,6 +33,9 @@ class AccountBindRequest(BaseModel):
     device_fingerprint: str
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传，由 /bind 校验并一次性消费
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountBindResponse(BaseModel):
     """账号绑定响应"""
@@ -47,6 +50,9 @@ class AccountLoginRequest(BaseModel):
     """账号登录请求"""
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountLoginResponse(BaseModel):
     """账号登录响应"""
@@ -87,6 +93,9 @@ class AccountBindRequest(BaseModel):
     device_fingerprint: str
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传，由 /bind 校验并一次性消费
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountBindResponse(BaseModel):
     """账号绑定响应"""
@@ -101,6 +110,9 @@ class AccountLoginRequest(BaseModel):
     """账号登录请求"""
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountLoginResponse(BaseModel):
     """账号登录响应"""
@@ -144,6 +156,9 @@ class AccountBindRequest(BaseModel):
     device_fingerprint: str
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传，由 /bind 校验并一次性消费
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountBindResponse(BaseModel):
     """账号绑定响应"""
@@ -158,6 +173,9 @@ class AccountLoginRequest(BaseModel):
     """账号登录请求"""
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountLoginResponse(BaseModel):
     """账号登录响应"""
@@ -197,6 +215,9 @@ class AccountBindRequest(BaseModel):
     device_fingerprint: str
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传，由 /bind 校验并一次性消费
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountBindResponse(BaseModel):
     """账号绑定响应"""
@@ -211,6 +232,9 @@ class AccountLoginRequest(BaseModel):
     """账号登录请求"""
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountLoginResponse(BaseModel):
     """账号登录响应"""
@@ -257,6 +281,9 @@ class AccountBindRequest(BaseModel):
     device_fingerprint: str
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传，由 /bind 校验并一次性消费
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountBindResponse(BaseModel):
     """账号绑定响应"""
@@ -271,6 +298,9 @@ class AccountLoginRequest(BaseModel):
     """账号登录请求"""
     username: str
     password: str
+    # [2026-12-16] 图片验证码：api 模式必传
+    challenge_id: Optional[str] = None
+    captcha_code: Optional[str] = None
 
 class AccountLoginResponse(BaseModel):
     """账号登录响应"""
