@@ -544,11 +544,18 @@ def _is_list_marker_number(number: str) -> bool:
     return n[-1] in '.．、)）]】'
 
 
-def _classify_non_heading(content: str, text: str, number: str):
+def _classify_non_heading(content: str, text: str, number: str,
+                          in_heading_auto_group: bool = False):
     """无标题格式（无标题样式、无显式/级联大纲级别）候选的统一归类。
 
     返回 `(category, confidence, reasons)`。识别/分类两阶段共用，
     避免两处判据分叉（2026-11-11 之前的教训：一处分歧就出现大批误判）。
+
+    in_heading_auto_group（2026-12-23）：该段落的 Word 自动编号 (numId, ilvl)
+    与「已识别为标题样式」的段落同组，且组内标题数不少于正文数。用于修正
+    `5. 通信光缆`、`7. 视频监视系统` 这类「与 1.~12. 共享同一自动编号序列、
+    只是 pStyle 错成 List Paragraph」的一级章标题被 `_is_list_marker_number`
+    一刀切成正文条款的问题。只对短、无正文特征的条目放行。
 
     判定顺序：
 
@@ -588,11 +595,18 @@ def _classify_non_heading(content: str, text: str, number: str):
     #    候选（旧实现一律归正文条款，这里保持同样的保守口径，避免把
     #    `4) 气体灭火系统` 当漏检、默认勾选转标题）；
     #  · `1 概述` 这种**章节号**（无分隔符）仍是标题形态，短文本判漏检。
-    if body_reason or too_long or _is_list_marker_number(number):
-        reason = body_reason or (f'单级列表编号，正文枚举'
-                                 if _is_list_marker_number(number)
-                                 else f'没有标题编号，文本超过 {SHORT_SENTENCE_MAX} 字，按正文处理')
+    if body_reason or too_long:
+        reason = body_reason or f'没有标题编号，文本超过 {SHORT_SENTENCE_MAX} 字，按正文处理'
         return CATEGORY_BODY, 'medium', [reason]
+    if _is_list_marker_number(number):
+        if in_heading_auto_group and not _is_title_numbered(number):
+            # 与已识别标题共享同一自动编号序列（numId/ilvl），且短、无正文特征
+            # → 是漏了标题样式的同级章标题，不是正文枚举（2026-12-23）。
+            return CATEGORY_MISSING, 'high', [
+                '当前不是标题格式，Word 大纲视图里看不到',
+                '与同级标题共享同一 Word 自动编号序列，形态为同级章节标题',
+            ]
+        return CATEGORY_BODY, 'medium', ['单级列表编号，正文枚举']
     return CATEGORY_MISSING, 'high', ['当前不是标题格式，Word 大纲视图里看不到']
 
 
@@ -888,6 +902,83 @@ class TitlePreprocessor:
         """
         depth = _number_depth(number_part)
         return min(depth, TitlePreprocessor.MAX_LEVEL)
+
+    @staticmethod
+    def infer_base_level(items) -> int:
+        """全文唯一的基准级别（2026-12-23 修正：不再逐段动态抬升）。
+
+        为什么放弃逐段动态锚点：旧实现遇到任意「无编号的标题样式段落」就把 base
+        抬成其级别 + 1。青岛附件3里 `[518] 时钟系统本章节接口分界` 是无编号的
+        Heading 1 插图小标题，夹在 6.1 序列中间，却把后半篇 149 条三级编号全推成
+        H4，而前半篇同形态的 4.1.x 仍是 H3；而且用户在表格里把它改成「降为正文」
+        也无效（本函数只读引擎分类，不读界面编辑）。格式错误的一个段落不该污染全文。
+
+        新口径（全文单值，与「编号起始级别」手动下拉互补）：
+          1) 顶级编号（depth==1，如 `1.`、`1、`）中「已套标题样式」条目的级别众数
+             —— 顶级编号就是这套编号的顶层，其级别即基准：
+               · `1. 前言` 为 Heading 1 → base=1，`4.1.3` → H3；
+               · `第二章` H1 + 章内 `1、`/`1.3` 全 Heading 2 → base=2，`1.3` → H3。
+          2) 若顶级编号都没有标题样式（全属漏检），退回「首个带编号标题之前最近的
+             无编号标题级别 + 1」；仍无则默认 1。
+        """
+        from collections import Counter
+        title_cats = (CATEGORY_NORMAL, CATEGORY_MISSING)
+        titled = [it for it in sorted(items, key=lambda x: int(x.get('index', 0)))
+                  if it.get('category') in title_cats]
+        top_styled = []
+        for it in titled:
+            num = (it.get('number') or '').strip()
+            if not num or _number_depth(num) != 1:
+                continue
+            hs = it.get('is_heading_style', it.get('category') == CATEGORY_NORMAL)
+            if hs:
+                top_styled.append(int(it.get('detected_level') or 1))
+        if top_styled:
+            return min(TitlePreprocessor.MAX_LEVEL,
+                       Counter(top_styled).most_common(1)[0][0])
+        first_num = next((i for i, it in enumerate(titled)
+                          if (it.get('number') or '').strip()), None)
+        if first_num is not None:
+            for it in reversed(titled[:first_num]):
+                if not (it.get('number') or '').strip():
+                    return min(TitlePreprocessor.MAX_LEVEL,
+                               int(it.get('detected_level') or 1) + 1)
+        return 1
+
+    @staticmethod
+    def compute_number_levels(items, manual_base=None) -> Dict[int, int]:
+        """按「全文单一基准级别 + 编号深度 - 1」推断带编号标题的目标级别。
+
+        为什么需要独立的 number_level 而不是改 detected_level：
+            detected_level 在 _detect_headings_in 里是「样式级别优先，无样式才按编号
+            推断」（2026-11-10 专为 `4)` 这类推不出层级的编号修的）。但标书里常见
+            两种「样式级别与实际层级不符」：
+              A. 全篇 Heading 1，编号 1. / 4.1 / 4.1.1 —— 纯编号深度即可定级（偏移 0）；
+              B. `第二章 技术规范书` 为 Heading 1，其下全是 Heading 2，但编号是
+                 `1、` / `1.3` / `2.2` 这类章内相对编号 —— 需整体比编号深度下移一级。
+            单靠 infer_level（只数点号）在 B 场景会把 `1、` 算成 H1、`1.3` 算成 H2，
+            全错一级。故另算 number_level，不碰既有 detected_level 口径。
+
+        口径（用户 2026-12-23 拍板「全自动推断 + 手动下拉兜底」）：
+            number_level = 全文基准级别 + (编号深度 - 1)
+            · 自动基准由 infer_base_level() 全文只算一次，不随无编号图题漂移；
+            · manual_base 传入 1..8 时直接固定基准，跳过自动推断（兜底）；
+            · 无编号标题不参与编号纠正（保持原级别，由用户手动处理）；
+            · 仅对引擎认定为标题的两类（normal + missing）计算；编号断裂不影响定级。
+        """
+        base = int(manual_base) if manual_base else TitlePreprocessor.infer_base_level(items)
+        result: Dict[int, int] = {}
+        title_cats = (CATEGORY_NORMAL, CATEGORY_MISSING)
+        for it in sorted(items, key=lambda x: int(x.get('index', 0))):
+            if it.get('category') not in title_cats:
+                continue
+            num = (it.get('number') or '').strip()
+            if not num:
+                continue
+            depth = _number_depth(num)
+            result[int(it['index'])] = min(
+                TitlePreprocessor.MAX_LEVEL, base + depth - 1)
+        return result
 
     @staticmethod
     def detect_headings(docx_file, progress_callback=None) -> List[Dict]:
@@ -1345,6 +1436,18 @@ class TitlePreprocessor:
             auto = auto_info.get(idx)
             return groups.get((auto['num_id'], auto['ilvl'])) if auto else None
 
+        # 与「已套标题样式」段落共享同一自动编号序列的组（2026-12-23）：
+        # 用于把 `5. 通信光缆` 这类同序列却错成 List Paragraph 的单级编号
+        # 从「正文条款」纠回「漏检」，不泛化到普通 1) / （1） 枚举。
+        heading_auto_groups = {
+            key for key, g in groups.items()
+            if g['heading'] >= 1 and g['heading'] >= g['body']
+        }
+
+        def _in_heading_auto_group(idx):
+            auto = auto_info.get(idx)
+            return bool(auto and (auto['num_id'], auto['ilvl']) in heading_auto_groups)
+
         def _body_hint(idx):
             """降级时建议改用的正文样式：同组最常见正文样式 → 全篇最常见正文样式。"""
             g = _group_of(idx)
@@ -1392,7 +1495,8 @@ class TitlePreprocessor:
                 # （`1.1.1招标人：见投标须知前附表。`）也会进 heads。判据统一
                 # 收在 `_classify_non_heading()`：带标题编号的进「疑似条款」，
                 # 不带标题编号的正文进「正文条款」，剩下的才是真漏检。
-                cat, conf, why = _classify_non_heading(content, h['text'], number)
+                cat, conf, why = _classify_non_heading(
+                    content, h['text'], number, _in_heading_auto_group(idx))
                 item['category'] = cat
                 item['suggestion'] = (ACTION_HEADING if cat == CATEGORY_MISSING
                                       else ACTION_KEEP)
@@ -1520,7 +1624,8 @@ class TitlePreprocessor:
             else:
                 # 与第一阶段同一口径（`_classify_non_heading`）：
                 # 带标题编号的长文本/条文 → 疑似条款；不带标题编号的 → 正文条款。
-                cat, conf, why = _classify_non_heading(content, text, number)
+                cat, conf, why = _classify_non_heading(
+                    content, text, number, _in_heading_auto_group(idx))
                 item['category'] = cat
                 item['suggestion'] = (ACTION_HEADING if cat == CATEGORY_MISSING
                                       else ACTION_KEEP)

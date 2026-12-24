@@ -286,6 +286,13 @@ def _check_captcha_or_fail(prefix: str, ch, user_input) -> dict:
     return payload
 
 
+# [2026-12-24] 绑定表单提交的「待绑定」载荷，交给不渲染 form 的短路帧处理。
+# 与 _LOGIN_PENDING_KEY 同因：dialog 是 fragment，内容跨 rerun additive
+# （dialog_decorator.py:185）。登录弹窗的真机逐帧取证见 _render_login_dialog 开头注释，
+# 绑定弹窗成功路径此前仍是旧写法（渲染 form 的帧里 app-scope rerun），属同型风险。
+_BIND_PENDING_KEY = '_bind_submit_pending'
+
+
 def _clear_bind_dialog():
     """关闭绑定弹窗并清空输入。
 
@@ -297,6 +304,7 @@ def _clear_bind_dialog():
         st.session_state.pop(k, None)
     _rotate_captcha('bind')
     st.session_state.pop(_captcha_error_key('bind'), None)
+    st.session_state.pop(_BIND_PENDING_KEY, None)
 
 
 @st.dialog("🔗 绑定账号", width="large", on_dismiss=_clear_bind_dialog)
@@ -313,6 +321,31 @@ def _render_bind_dialog(device_fingerprint):
     —— 弹窗内输入/提交只重跑弹窗自己，右侧主界面不动。
     """
     from account_manager import create_account_manager
+
+    # [2026-12-24] 「短路帧」（与 _render_login_dialog 同方案，2026-12-22 已真机验证）：
+    # 提交时只存载荷并 fragment rerun，清掉旧 form delta；下一帧在**不渲染 form**
+    # 的前提下完成绑定，再 app rerun 关闭弹窗，避免 additive 叠加出双框/双 form。
+    # 失败则同帧继续渲染表单 + 错误提示，不多触发一轮 rerun。
+    pending = st.session_state.pop(_BIND_PENDING_KEY, None)
+    if pending is not None:
+        mgr = create_account_manager()
+        success, msg = mgr.bind_account(
+            device_fingerprint, pending['username'], pending['password'],
+            captcha=pending.get('captcha'))
+        if success:
+            st.session_state.logged_in_username = pending['username'].strip()
+            st.session_state.logged_in_user_id = app_state.get_user_id()
+            st.session_state.sidebar_user_data = None
+            _remember_login(device_fingerprint, app_state.get_user_id(),
+                            pending['username'].strip())
+            _clear_bind_dialog()
+            st.session_state['auth_success_msg'] = msg + " 已自动登录。"
+            st.rerun()          # 本帧无 form delta，app rerun 直接关闭弹窗
+        else:
+            # challenge 已被后端消费，必须换一张新图（含用户名重复等失败）；
+            # 提示与表单同帧渲染，缩小「空框且无反馈」窗口。
+            _rotate_captcha('bind')
+            st.session_state[_captcha_error_key('bind')] = msg
 
     st.markdown(_BIND_DIALOG_CSS, unsafe_allow_html=True)
     _pop_captcha_error('bind')
@@ -374,21 +407,16 @@ def _render_bind_dialog(device_fingerprint):
         elif not bind_username or not bind_password:
             st.error("用户名和密码不能为空")
         else:
-            mgr = create_account_manager()
-            success, msg = mgr.bind_account(device_fingerprint, bind_username, bind_password,
-                                            captcha=captcha)
-            if success:
-                st.session_state.logged_in_username = bind_username.strip()
-                st.session_state.logged_in_user_id = app_state.get_user_id()
-                st.session_state.sidebar_user_data = None
-                _remember_login(device_fingerprint, app_state.get_user_id(), bind_username.strip())
-                _clear_bind_dialog()
-                # 同登录弹窗：成功消息存 session_state，由 render_sidebar 在 dialog 外弹出
-                st.session_state['auth_success_msg'] = msg + " 已自动登录。"
-                st.rerun()
-            else:
-                # challenge 已被后端消费，必须换一张新图（含用户名重复等失败）
-                _fail_captcha('bind', msg)
+            # [2026-12-24] 不在渲染 form 的这次 run 里绑定并 app rerun（会叠加双框，
+            # 原因见函数开头短路帧注释）。载荷交给短路帧：先 fragment rerun
+            # 清掉旧 form delta，再在不渲染 form 的帧里绑定、关闭弹窗。
+            # 成功消息仍由 dialog 外的 render_sidebar 弹 toast（同登录弹窗）。
+            st.session_state[_BIND_PENDING_KEY] = {
+                'username': bind_username,
+                'password': bind_password,
+                'captcha': captcha,
+            }
+            _rerun_fragment_or_app()
 
 
 def _remember_login(device_fp: str, user_id: str, username: str):

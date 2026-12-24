@@ -32,10 +32,7 @@ logger = logging.getLogger('WordStyle')
 
 # 识别引擎版本：参与结果缓存签名。识别规则一变就改这里，旧缓存自动失效，
 # 避免界面还显示上一版规则的结果（2026-11-05 起沿用这个约定）。
-_ENGINE_VER = '2026-12-09-unify-mode-v8'
-
-# 标题文字长度过滤的默认阈值（用户 2026-11-06 指定：默认 20 字符）。
-DEFAULT_MAX_TITLE_CHARS = 20
+_ENGINE_VER = '2026-12-23-global-base-v9'
 
 # 每页渲染条数可选项。每条要渲染 3 个控件（勾选/编号/动作），一页 100 条约 300 个
 # 控件；而 Streamlit 的任何控件交互都会重跑所在 fragment，行数越多单次响应越慢。
@@ -53,6 +50,14 @@ _UNIFY_HEADING = '统一为标题样式'
 _UNIFY_OUTLINE = '统一为大纲级别'
 _KEY_UNIFY_HEADING = 'to_unify_heading'
 _KEY_UNIFY_OUTLINE = 'to_unify_outline'
+
+# 「按编号一键纠正」（2026-12-23 用户拍板）：纠正目标级别的来源开关，
+# 与「标题输出形式」（输出形式开关）正交。无编号标题不参与编号纠正，
+# 保持原级别由用户手动处理；勾选输出形式时无编号标题随全篇统一形式。
+_KEY_NUMBER_CORRECT = 'to_number_correct'
+_KEY_NUMBER_BASE = 'to_number_base'
+_NUMBER_BASE_AUTO = '自动'
+_NUMBER_BASE_OPTIONS = [_NUMBER_BASE_AUTO] + [f'H{i}' for i in range(1, 9)]
 
 
 def _page_size_label(n: int) -> str:
@@ -95,18 +100,60 @@ _SUMMARY_CSS = (
     "</style>"
 )
 
+# 紧凑分割线 + 行内标签对齐（2026-12-24 用户要求）：
+# - Streamlit 的 st.markdown("---") 生成的 <hr> 上下各有 32px 外边距，
+#   两条分割线夹着「标题输出形式」一行时留白过大；改用自定义细线控制间距。
+# - st.checkbox 自带顶部内边距，同排的 st.markdown 标签默认顶对齐会显得偏高；
+#   把标签放进 2.5rem 高的 flex 容器并垂直居中，与复选框文字基线对齐。
+_TP_LAYOUT_CSS = (
+    "<style>\n"
+    "    .tp-compact-rule {\n"
+    "        height: 1px;\n"
+    "        background: var(--border-color, rgba(49, 51, 63, 0.16));\n"
+    "        margin: 0.35rem 0;\n"
+    "    }\n"
+    "</style>"
+)
+
+
+def _compact_divider():
+    """渲染上下留白紧凑的分割线，替代 margin:32px 的 st.markdown('---')。"""
+    st.markdown(_TP_LAYOUT_CSS + "<div class='tp-compact-rule'></div>",
+                unsafe_allow_html=True)
+
+
+def _row_label(text, bold=False, align="center"):
+    """与 st.checkbox / st.multiselect / st.selectbox 同排的标签。
+
+    align='center'：与 multiselect / selectbox（文字垂直居中于 2.5rem 控件）对齐；
+    align='top'：与 checkbox（文字紧贴控件顶部，容器下方还有约 16px 块间距）对齐。
+    """
+    weight = "700" if bold else "400"
+    v_align = ("align-items:flex-start;padding-top:1px;" if align == "top"
+               else "align-items:center;")
+    st.markdown(
+        "<div style='height:2.5rem;display:flex;" + v_align +
+        "text-align:left;font-size:1rem;font-weight:" + weight + ";"
+        "white-space:nowrap;'>" + text + "</div>",
+        unsafe_allow_html=True,
+    )
+
+
 # 处理方式下拉项：顺序固定，索引稳定（会话里存的是字符串本身，不是索引）
 _ACTION_OPTIONS = ['保持不动'] + [f'转为 H{i}' for i in range(1, 10)] + ['降为正文']
 
 
-def _default_action(item) -> str:
+def _default_action(item, level=None) -> str:
     """按引擎建议给出默认处理方式。
 
     漏检 → 转标题（用户要求"尽量多识别"）；误套 → 降为正文；
     正常标题 / 疑似条款 / 正文条款 → 保持不动（不动就是最安全的）。
+
+    level 可选：按编号一键纠正开启时传 number_level，使「恢复默认」与
+    「统一输出形式」使用同一级别口径（2026-12-23）。
     """
     if item['category'] == CATEGORY_MISSING:
-        return f"转为 H{item['detected_level']}"
+        return f"转为 H{level if level is not None else item['detected_level']}"
     if item['category'] == CATEGORY_MISUSE:
         return '降为正文'
     return '保持不动'
@@ -305,12 +352,40 @@ def _category_badge(item) -> str:
             f"white-space:nowrap;'>{html.escape(label)}</span>")
 
 
-def _suggestion_text(item) -> str:
+def _suggestion_text(item, level=None) -> str:
     if item['suggestion'] == ACTION_HEADING:
-        return f"转 H{item['detected_level']}"
+        return f"转 H{level if level is not None else item['detected_level']}"
     if item['suggestion'] == ACTION_DEMOTE:
         return '降为正文'
     return '保持'
+
+
+def _current_number_levels(items):
+    """当前「编号起始级别」下拉对应的全文 number_level（批量动作与建议列共用）。"""
+    val = st.session_state.get(_KEY_NUMBER_BASE, _NUMBER_BASE_AUTO)
+    base = None if val == _NUMBER_BASE_AUTO else int(str(val)[1:])
+    return TitlePreprocessor.compute_number_levels(items, manual_base=base)
+
+
+def _effective_suggestion(item, number_levels=None) -> str:
+    """「建议」列文案（2026-12-23）：与生效的级别方案/处理方式列同步。
+
+    此前「建议」只读引擎静态字段，勾了「按编号一键纠正」或「统一输出形式」后
+    处理方式已变成 `转为 H2/H3`，建议列却仍显示「保持」，看起来像没生效。
+    现在批量开关开启时按目标级别显示 `转 H{n}`；逐条手动微调不联动，
+    保留「建议」与「我的选择」的语义区分。
+    """
+    if item['category'] in (CATEGORY_NORMAL, CATEGORY_MISSING):
+        unify = (st.session_state.get(_KEY_UNIFY_HEADING)
+                 or st.session_state.get(_KEY_UNIFY_OUTLINE))
+        correct = st.session_state.get(_KEY_NUMBER_CORRECT)
+        if unify or correct:
+            nl = (number_levels or {}).get(item['index'])
+            if unify:
+                return f"转 H{_target_level(item, number_levels)}"
+            if correct and nl is not None:
+                return f"转 H{nl}"
+    return _suggestion_text(item)
 
 
 def _load_items(user_id, uploaded, progress_callback):
@@ -406,14 +481,15 @@ def render_title_preprocess():
         st.session_state["title_organize_numbers"] = {
             it['index']: it['number'] for it in items}
         st.session_state["to_only_abnormal"] = False
-        st.session_state["to_hide_long"] = False
-        st.session_state["to_max_chars"] = DEFAULT_MAX_TITLE_CHARS
         st.session_state["to_show_body"] = False
         st.session_state["to_hide_suspect"] = False
         st.session_state["to_quick"] = True   # 误套默认勾选，开关同步为"已勾"
         # 统一输出形式：两个复选框默认都不勾（2026-12-09 用户改版）
         st.session_state[_KEY_UNIFY_HEADING] = False
         st.session_state[_KEY_UNIFY_OUTLINE] = False
+        # 按编号一键纠正：默认关闭，起始级别默认自动推断（2026-12-23）
+        st.session_state[_KEY_NUMBER_CORRECT] = False
+        st.session_state[_KEY_NUMBER_BASE] = _NUMBER_BASE_AUTO
         st.session_state["to_page"] = 0
         st.session_state["to_page_size"] = DEFAULT_PAGE_SIZE
         st.session_state["to_sel_epoch"] = 0
@@ -441,15 +517,16 @@ def render_title_preprocess():
     # 保证 checkbox 状态 key 完全一致（哈希是纯函数，各处算结果相同）。
     suffix = hashlib.md5(str(sig).encode('utf-8')).hexdigest()[:8]
     sel = _render_filters(items, level_options, suffix)
-    selected_levels, only_abnormal, hide_long, max_chars = sel[:4]
-    show_body, hide_suspect = sel[4], sel[5]
+    selected_levels, only_abnormal = sel[0], sel[1]
+    show_body, hide_suspect = sel[2], sel[3]
 
-    # 计算当前筛选结果（分页前）
-    rows = _filter_items(items, selected_levels, only_abnormal, hide_long,
-                         max_chars, show_body, hide_suspect)
+    # 计算当前筛选结果（分页前）。hide_long/max_chars 两个位置参数保留仅为
+    # 兼容历史测试调用，长度过滤已按用户 2026-12-23 要求移除。
+    rows = _filter_items(items, selected_levels, only_abnormal,
+                         False, 0, show_body, hide_suspect)
     total_rows = len(rows)
 
-    st.markdown("---")
+    _compact_divider()
     _render_toolbar(items, rows, sig, temp_path)
     # 后台任务进度 / 结果展示（每 0.5s 轮询，不阻塞主界面）
     _render_task_progress()
@@ -479,7 +556,7 @@ def render_title_preprocess():
     if _raw_size == PAGE_ALL:
         # 「一页显示全部」用 data_editor 单元素渲染：逐行控件在几百行时会超线性劣化
         # （实测 358 行 >400s），详见 _render_all_table 的说明。
-        _render_all_table(rows, sig)
+        _render_all_table(rows, sig, items)
     else:
         _render_table(items, page_rows, sig)
     _render_pager('b', total_rows, page, max_page, page_size, with_page_size=False)
@@ -507,12 +584,46 @@ def _render_summary(items):
 
 
 def _render_filters(items, level_options, suffix):
-    """筛选：格式异常 / 标题级别 / 长度上限 / 显示正文条款 / 不显示疑似条款。
+    """筛选区（2026-12-24 用户截图排布）：
+    第 1 行 显示标题级别（可多选）+ 多选框；
+    第 2 行 只看格式异常 / 不显示疑似条款 / 显示正文条款（三选同排）；
+    第 3 行 ⚡ 快速选择“误套”（只控制误套勾选，不改筛选条件）；
+    第 4 行 按编号一键纠正 + 编号起始级别（选项区最下面，分割线之上）。
 
-    另含「快速选择误套」复选框（2026-12-09 用户要求移到「显示正文条款」之下）：
-    它**只**控制误套条目的勾选，不动漏检/正常/疑似/正文，也不改筛选条件。
+    2026-12-23 用户要求删除「不显示过长的标题 / 字符数上限」一行：最初为
+    识别疑似条款前的辅助过滤，现已能识别疑似条款，该筛选作用不大。
     """
-    col_abn, col_level = st.columns([1.1, 2.9], vertical_alignment="center")
+    # 2026-12-24 用户按截图指定排布：
+    #   第 1 行：显示标题级别（可多选） + 多选框
+    #   第 2 行：只看格式异常 / 不显示疑似条款 / 显示「正文条款」条目（三选同排）
+    #   第 3 行：⚡ 快速选择“误套”
+    # 之后是分割线 + 工具区（按编号一键纠正、标题输出形式）。
+    # 2026-12-24 用户要求：在「显示标题级别（可多选）」之上加一条分割线
+    _compact_divider()
+    col_lab, col_ms, _ = st.columns([1, 2, 1], vertical_alignment="center")
+    with col_lab:
+        _row_label("显示标题级别（可多选）")
+    with col_ms:
+        picked = st.multiselect(
+            "显示标题级别（可多选）",
+            options=level_options,
+            # 不传 default：默认值已写进 st.session_state["to_levels"]，
+            # 两处同时给会触发 Streamlit 的 "default value but also set via
+            # Session State API" 告警。
+            key="to_levels",
+            label_visibility="collapsed",
+            placeholder="默认全部显示；取消勾选即隐藏该级别",
+        )
+
+    body_count = sum(1 for it in items if it['category'] == CATEGORY_BODY)
+    suspect_count = sum(1 for it in items if it['category'] == CATEGORY_SUSPECT)
+    # 三个筛选开关**同一行**（用户 2026-12-24 截图排布）：顺序为
+    # 只看格式异常 → 不显示疑似条款 → 显示正文条款；条数为 0 时仍渲染（禁用），
+    # 保持布局稳定、用户始终能看到功能入口。
+    # 第 3 列略宽：标签「显示「正文条款」条目（N 条，默认折叠）」最长，
+    # 等分会被截断成省略号。
+    col_abn, col_suspect, col_body = st.columns(
+        [1, 1, 1.5], vertical_alignment="center")
     with col_abn:
         only_abnormal = st.checkbox(
             "只看格式异常的条目", key="to_only_abnormal",
@@ -520,68 +631,6 @@ def _render_filters(items, level_options, suffix):
                  "「漏检」（该是标题却没有标题格式）、"
                  "「误套」（有标题格式但内容是正文）、"
                  "「疑似条款」「正文条款」（都没有标题格式）。")
-    with col_level:
-        col_lab, col_ms = st.columns([1.2, 2.8], vertical_alignment="top")
-        with col_lab:
-            st.markdown(
-                "<div style='height:2.5rem;display:flex;align-items:center;"
-                "text-align:left;font-size:1rem;white-space:nowrap;'>"
-                "显示标题级别（可多选）</div>",
-                unsafe_allow_html=True,
-            )
-        with col_ms:
-            picked = st.multiselect(
-                "显示标题级别（可多选）",
-                options=level_options,
-                # 不传 default：默认值已写进 st.session_state["to_levels"]，
-                # 两处同时给会触发 Streamlit 的 "default value but also set via
-                # Session State API" 告警。
-                key="to_levels",
-                label_visibility="collapsed",
-                placeholder="默认全部显示；取消勾选即隐藏该级别",
-            )
-
-    col_hide, col_len = st.columns([1.1, 2.9], vertical_alignment="center")
-    with col_hide:
-        hide_long = st.checkbox(
-            "不显示过长的标题", key="to_hide_long",
-            help="勾选后隐藏标题文字超过右侧字符数的条目；不统计编号。",
-        )
-    with col_len:
-        col_lab2, col_num, _ = st.columns([1.2, 0.85, 1.95], vertical_alignment="top")
-        with col_lab2:
-            st.markdown(
-                "<div style='height:2.5rem;display:flex;align-items:center;"
-                "text-align:left;font-size:1rem;white-space:nowrap;'>"
-                "字符数上限（不含编号）</div>",
-                unsafe_allow_html=True,
-            )
-        with col_num:
-            if "to_max_chars" not in st.session_state:
-                st.session_state["to_max_chars"] = DEFAULT_MAX_TITLE_CHARS
-            max_chars = st.number_input(
-                "字符数上限（不含编号）",
-                min_value=1, max_value=300, step=1,
-                key="to_max_chars",
-                label_visibility="collapsed",
-                help="默认 20。只数标题文字本身，标题编号（如 7.4.17）不计入。",
-            )
-
-    body_count = sum(1 for it in items if it['category'] == CATEGORY_BODY)
-    suspect_count = sum(1 for it in items if it['category'] == CATEGORY_SUSPECT)
-    # 两个开关**同一行**（用户 2026-11-11 要求）：它们是一对互斥视角的入口，
-    # 分开两行会让人以为要分别设置。条数为 0 时也渲染（禁用），保持布局稳定、
-    # 用户始终能看到功能入口。
-    col_body, col_suspect = st.columns(2, vertical_alignment="center")
-    with col_body:
-        show_body = st.checkbox(
-            f"显示「正文条款」条目（{body_count} 条，默认折叠）",
-            key="to_show_body",
-            disabled=body_count == 0,
-            help="正文条款 = **不带标题编号**的正文长句（单级枚举 1)、"
-                 "或无编号的整句），有明确正文特征（冒号/句末标点/整句/超 300 字）。"
-                 "识别它们是为了不漏，但转成标题会把整段正文抬进目录，默认不显示。",
-        )
     with col_suspect:
         hide_suspect = st.checkbox(
             f"不显示疑似条款（{suspect_count} 条）",
@@ -592,6 +641,15 @@ def _render_filters(items, level_options, suffix):
                  "同一父级编号连续、上一条为疑似条款时，紧跟的短条目也算这一类。"
                  "**默认显示**（先让你看到全貌）；勾上后从列表里过滤掉这一类，"
                  "取消勾选即恢复显示。",
+        )
+    with col_body:
+        show_body = st.checkbox(
+            f"显示「正文条款」条目（{body_count} 条，默认折叠）",
+            key="to_show_body",
+            disabled=body_count == 0,
+            help="正文条款 = **不带标题编号**的正文长句（单级枚举 1)、"
+                 "或无编号的整句），有明确正文特征（冒号/句末标点/整句/超 300 字）。"
+                 "识别它们是为了不漏，但转成标题会把整段正文抬进目录，默认不显示。",
         )
 
     # 「快速选择“误套”」复选框（2026-12-09 用户要求移到此处，原在工具区）：
@@ -611,8 +669,44 @@ def _render_filters(items, level_options, suffix):
              "也不改变上方筛选条件。",
     )
 
-    return (set(picked or []), only_abnormal, hide_long, int(max_chars),
-            show_body, hide_suspect)
+    # 「按编号一键纠正」排选项区最下面（2026-12-23 用户指定，2026-12-24 截图确认）：
+    # 左复选框 + 右侧「编号起始级别」标签与下拉，同一行；位于「⚡ 快速选择误套」
+    # 之下、分割线之上；「标题输出形式」则是分割线之下的独立区。
+    def _on_number_correct():
+        _refresh_level_scheme(items, suffix, _current_number_levels(items))
+
+    def _on_number_base():
+        # 起始级别变化时需用新值重算，不能沿用上次渲染的闭包。
+        _refresh_level_scheme(items, suffix, _current_number_levels(items))
+
+    col_num_on, col_num_base = st.columns([1.1, 2.9], vertical_alignment="center")
+    with col_num_on:
+        st.checkbox(
+            "按编号一键纠正", key=_KEY_NUMBER_CORRECT,
+            on_change=_on_number_correct,
+            help=("对所有带编号的正常标题与漏检，按「编号起始级别 + 编号深度 - 1」"
+                  "批量勾选并重新定级（如章内 1、→H2、1.3→H3，无章标题 1.→H1、"
+                  "4.1→H2）。无编号标题（如「第二章 技术规范书」）不参与纠正，"
+                  "保持原级别由用户手动处理；与「标题输出形式」正交，"
+                  "取消则恢复解析后默认。"),
+        )
+    with col_num_base:
+        col_blab, col_bsel, _ = st.columns([1.2, 0.85, 1.95], vertical_alignment="center")
+        with col_blab:
+            _row_label("编号起始级别")
+        with col_bsel:
+            st.selectbox(
+                "编号起始级别",
+                options=_NUMBER_BASE_OPTIONS,
+                key=_KEY_NUMBER_BASE,
+                on_change=_on_number_base,
+                label_visibility="collapsed",
+                disabled=not st.session_state.get(_KEY_NUMBER_CORRECT),
+                help="默认「自动」：从前置无编号章标题推断起始级别，无章标题则 H1。"
+                     "推断不符时手动选 H1~H8 兜底。",
+            )
+
+    return (set(picked or []), only_abnormal, show_body, hide_suspect)
 
 
 def _filter_items(items, selected_levels, only_abnormal, hide_long, max_chars,
@@ -624,7 +718,8 @@ def _filter_items(items, selected_levels, only_abnormal, hide_long, max_chars,
       · 「显示正文条款」不勾 → 过滤掉正文条款；
       · 「不显示疑似条款」勾上 → 过滤掉疑似条款；
       · 两个开关互不排斥，也与其它类别无关，不存在「只看某一类」。
-    级别、长度是**交集**过滤，作用在类别结果之上。
+    级别是**交集**过滤，作用在类别结果之上。hide_long/max_chars 参数保留
+    仅为兼容历史测试，长度过滤已移除（2026-12-23 用户要求）。
 
     「只看格式异常」= 保留 `category != CATEGORY_NORMAL` 的全部条目，
     因此**包含误套**（用户 2026-11-11 明确）；旧实现按 `is_heading` 判断，
@@ -642,8 +737,6 @@ def _filter_items(items, selected_levels, only_abnormal, hide_long, max_chars,
             # 当成"格式没问题"过滤掉了 —— 恰好漏掉最该修的那一类。
             continue
         if ("H%d" % it['detected_level']) not in selected_levels:
-            continue
-        if hide_long and len(_title_text(it)) > max_chars:
             continue
         rows.append(it)
     return rows
@@ -732,13 +825,29 @@ def _is_outline_only(item) -> bool:
     return bool(item.get('outline_level')) and not item.get('is_heading_style')
 
 
-def _apply_unify_mode(items, suffix, mode: str):
+def _target_level(item, number_levels=None) -> int:
+    """当前生效的目标级别（唯一来源，2026-12-23）。
+
+    按编号一键纠正开启且该条目有编号推断结果 → number_level；否则 → detected_level。
+    所有批量动作统一从这里取级别，因此「先纠正、再选输出形式」不会把级别覆盖回旧值，
+    来回切换顺序与最终状态无关。
+    """
+    if st.session_state.get(_KEY_NUMBER_CORRECT) and (number_levels or {}).get(item['index']) is not None:
+        return int(number_levels[item['index']])
+    return int(item['detected_level'])
+
+
+def _apply_unify_mode(items, suffix, mode: str, number_levels=None):
     """勾「统一为标题样式 / 统一为大纲级别」复选框：批量勾选全部标题并定级。
 
     用户 2026-12-09 拍板：勾任一项时，不管原来的勾选状态，把所有引擎认定为
-    标题的条目（normal + missing）全部勾选，处理方式设为「转为 H{detected_level}」。
+    标题的条目（normal + missing）全部勾选，处理方式设为「转为 H{目标级别}」。
     真正的样式 vs 大纲级别之分在 apply_changes 的 title_mode 参数里落实，
     这里只负责"全勾 + 定级"，逐条仍可再微调级别与编号。
+
+    2026-12-23 收口：目标级别改走 _target_level —— 按编号纠正开着时带编号条目
+    用 number_level，无编号章标题仍用 detected_level（级别不动），但一样被全勾，
+    使「统一为大纲级别」时全篇输出形式一致。
 
     为什么只选 normal + missing：这是引擎认定为标题的两类。疑似条款、
     正文条款、误套都不是标题（用户明确不参与统一），一概不碰。
@@ -748,10 +857,10 @@ def _apply_unify_mode(items, suffix, mode: str):
         if it['category'] not in (CATEGORY_MISSING, CATEGORY_NORMAL):
             continue
         _set_row_state(it['index'], suffix, checked=True,
-                       action=f"转为 H{it['detected_level']}")
+                       action=f"转为 H{_target_level(it, number_levels)}")
 
 
-def _restore_unify(items, suffix):
+def _restore_unify(items, suffix, number_levels=None):
     """两个统一复选框都取消 → 标题条目恢复到解析后的默认勾选/动作。
 
     用户 2026-12-09 明确：取消就是回到「解析后的默认输出」（漏检勾选+转 Hn、
@@ -767,7 +876,36 @@ def _restore_unify(items, suffix):
             continue
         _set_row_state(it['index'], suffix,
                        checked=_preset_checked(it, False),
-                       action=_default_action(it))
+                       action=_default_action(it, _target_level(it, number_levels)))
+
+
+def _refresh_level_scheme(items, suffix, number_levels):
+    """按「按编号一键纠正 × 标题输出形式」当前组合重算标题条目状态（2026-12-23）。
+
+    顺序无关：任一控件变化都从 session_state 重新推导完整状态，不依赖上一次操作。
+      · 输出形式勾任一项 → 全勾 normal+missing，级别取 _target_level（形式全篇统一）；
+      · 仅按编号纠正 → 只动带编号的 normal+missing，无编号标题保持原样由用户手动处理；
+      · 两者都关 → 恢复解析后默认。
+    """
+    if st.session_state.get(_KEY_UNIFY_HEADING) or st.session_state.get(_KEY_UNIFY_OUTLINE):
+        _apply_unify_mode(items, suffix, _UNIFY_HEADING, number_levels)
+    elif st.session_state.get(_KEY_NUMBER_CORRECT):
+        _bump_epoch()
+        for it in items:
+            if it['category'] not in (CATEGORY_MISSING, CATEGORY_NORMAL):
+                continue
+            lvl = (number_levels or {}).get(it['index'])
+            if lvl is None:
+                # 无编号标题不参与编号纠正；若此前因输出形式被全勾，
+                # 这里一并恢复解析后默认，避免取消输出形式后状态残留。
+                _set_row_state(it['index'], suffix,
+                               checked=_preset_checked(it, False),
+                               action=_default_action(it))
+                continue
+            _set_row_state(it['index'], suffix, checked=True,
+                           action=f"转为 H{lvl}")
+    else:
+        _restore_unify(items, suffix, number_levels)
 
 
 def _render_toolbar(items, rows, sig, temp_path):
@@ -785,31 +923,26 @@ def _render_toolbar(items, rows, sig, temp_path):
 
     def _on_unify_heading():
         if st.session_state.get(_KEY_UNIFY_HEADING):
-            # 勾上「标题样式」→ 互斥关掉「大纲级别」，再批量全勾定级。
+            # 勾上「标题样式」→ 互斥关掉「大纲级别」，再按当前级别方案全勾定级。
             st.session_state[_KEY_UNIFY_OUTLINE] = False
-            _apply_unify_mode(items, suffix, _UNIFY_HEADING)
-        else:
-            # 取消（两个都不勾）→ 恢复解析后默认。
-            _restore_unify(items, suffix)
+        _refresh_level_scheme(items, suffix, _current_number_levels(items))
 
     def _on_unify_outline():
         if st.session_state.get(_KEY_UNIFY_OUTLINE):
             st.session_state[_KEY_UNIFY_HEADING] = False
-            _apply_unify_mode(items, suffix, _UNIFY_OUTLINE)
-        else:
-            _restore_unify(items, suffix)
+        _refresh_level_scheme(items, suffix, _current_number_levels(items))
 
-    _lbl, _c1, _c2 = st.columns([1.2, 1, 1])
+    _lbl, _c1, _c2 = st.columns([1.2, 1, 1], vertical_alignment="center")
     with _lbl:
-        st.markdown("**标题输出形式**")
+        _row_label("标题输出形式", bold=True, align="top")
     with _c1:
         st.checkbox(
             "统一为标题样式", key=_KEY_UNIFY_HEADING,
             on_change=_on_unify_heading,
             disabled=not has_outline_only,
             help=("自动勾选所有正常标题与漏检，套 Heading N（目录可抓）。"
-                  "与「统一为大纲级别」互斥；级别按编号逻辑（1、→H1，1.1→H2），"
-                  "仍可逐条微调；取消则恢复默认勾选。"),
+                  "与「统一为大纲级别」互斥；目标级别若开启「按编号一键纠正」"
+                  "则按编号层级，否则按原样式级别；仍可逐条微调；取消则恢复默认勾选。"),
         )
     with _c2:
         st.checkbox(
@@ -820,8 +953,11 @@ def _render_toolbar(items, rows, sig, temp_path):
                   "（目录抓不到，需按大纲级别生成）。取消则恢复默认勾选。"),
         )
 
-    # 标题输出形式与下方按钮区之间加分割线（2026-12-09 用户要求）。
-    st.markdown("---")
+    # 「按编号一键纠正」已移到筛选项区最下面（2026-12-24 用户截图排布，
+    # 在分割线之上）；本区只保留「标题输出形式」与处理按钮。
+    # 标题输出形式与下方按钮区之间加分割线（2026-12-09 用户要求，
+    # 2026-12-24 改为紧凑间距）。
+    _compact_divider()
 
     col_re, col_go = st.columns([1, 2])
     with col_re:
@@ -859,6 +995,8 @@ def _render_toolbar(items, rows, sig, temp_path):
             # 「复选框勾着统一模式、条目却被重置成逐条默认」的状态不一致。
             st.session_state[_KEY_UNIFY_HEADING] = False
             st.session_state[_KEY_UNIFY_OUTLINE] = False
+            st.session_state[_KEY_NUMBER_CORRECT] = False
+            st.session_state[_KEY_NUMBER_BASE] = _NUMBER_BASE_AUTO
             _apply_preset(items, suffix, True)
             st.rerun(scope="fragment")
 
@@ -1053,7 +1191,7 @@ def _all_editor_key(rows, sig) -> str:
     return f"to_all_{h.hexdigest()[:10]}"
 
 
-def _render_all_table(rows, sig):
+def _render_all_table(rows, sig, items=None):
     """「一页显示全部」：用 st.data_editor 单元素渲染全部记录。
 
     为什么不用逐行控件：实测（2026-11-10）逐行 7 列 + 3 控件的布局在 100 行时
@@ -1067,6 +1205,8 @@ def _render_all_table(rows, sig):
     selected = st.session_state["title_organize_selected"]
     actions = st.session_state["title_organize_actions"]
     numbers = st.session_state["title_organize_numbers"]
+    # 基于全量 items（不是筛选后的 rows）算级别方案，保证 base 不随筛选条件漂移。
+    number_levels = _current_number_levels(items if items is not None else rows)
 
     st.caption(
         "📋 一页显示全部记录（表内滚动查看）。勾选、新编号、处理方式可直接在表内修改，"
@@ -1089,7 +1229,7 @@ def _render_all_table(rows, sig):
             '原文（含编号）': it['text'],
             '新编号': str(numbers.get(idx, it['number']) or ''),
             '现样式': it['style_description'],
-            '建议': _suggestion_text(it),
+            '建议': _effective_suggestion(it, number_levels),
             '处理方式': act,
         })
 
@@ -1168,6 +1308,7 @@ def _render_table(items, page_rows, sig):
     selected = st.session_state["title_organize_selected"]
     actions = st.session_state["title_organize_actions"]
     numbers = st.session_state["title_organize_numbers"]
+    number_levels = _current_number_levels(items)
 
     # on_change 回调：把控件交互后的最新值同步回 dict。
     # 回调发生在重跑之前（此时 session_state 里已是控件新值），
@@ -1229,7 +1370,7 @@ def _render_table(items, page_rows, sig):
             st.markdown(
                 f"<div title=\"{html.escape(it.get('reason_text') or '')}\" "
                 "style='font-size:0.82rem;color:#475569;line-height:1.4;'>"
-                f"{html.escape(_suggestion_text(it))}</div>",
+                f"{html.escape(_effective_suggestion(it, number_levels))}</div>",
                 unsafe_allow_html=True,
             )
 
